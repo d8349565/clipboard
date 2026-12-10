@@ -4,7 +4,7 @@ import os
 from typing import Callable
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QColor, QKeySequence
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -61,7 +61,12 @@ class SettingsDialog(QDialog):
         self._drag_pos: QPoint | None = None
 
         self.setWindowTitle("设置")
-        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        flags = (
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+            if parent is not None and parent.isVisible()
+            else Qt.Dialog | Qt.FramelessWindowHint
+        )
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setModal(True)
 
@@ -97,6 +102,11 @@ class SettingsDialog(QDialog):
         self._theme.setToolTip("立即预览；点击保存后记住选择，取消则恢复原主题")
         self._hotkey_show = QKeySequenceEdit(card)
         self._hotkey_pause = QKeySequenceEdit(card)
+        for edit in (self._hotkey_show, self._hotkey_pause):
+            if hasattr(edit, "setMaximumSequenceLength"):
+                edit.setMaximumSequenceLength(1)
+            if hasattr(edit, "setClearButtonEnabled"):
+                edit.setClearButtonEnabled(True)
         self._max_items = QSpinBox(card)
         self._persist = QCheckBox("启用 SQLite 持久化历史", card)
         self._auto_paste = QCheckBox("回车 / 双击时，直接粘贴到原窗口", card)
@@ -267,14 +277,18 @@ class SettingsDialog(QDialog):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self.parent() is not None:
-            p = self.parent()
+        p = self.parentWidget()
+        if p is not None and p.isVisible():
+            area = (p.screen() or QGuiApplication.primaryScreen()).availableGeometry()
             cx = p.x() + (p.width() - self.width()) // 2
             cy = p.y() + (p.height() - self.height()) // 2
-            area = p.screen().availableGeometry()
-            cx = max(area.left(), min(cx, area.right() - self.width() + 1))
-            cy = max(area.top(), min(cy, area.bottom() - self.height() + 1))
-            self.move(cx, cy)
+        else:
+            area = (QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()).availableGeometry()
+            cx = area.left() + (area.width() - self.width()) // 2
+            cy = area.top() + (area.height() - self.height()) // 2
+        cx = max(area.left(), min(cx, area.right() - self.width() + 1))
+        cy = max(area.top(), min(cy, area.bottom() - self.height() + 1))
+        self.move(cx, cy)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -356,7 +370,7 @@ class SettingsDialog(QDialog):
         self._hotkey_show.setKeySequence(QKeySequence("Alt+C"))
         self._hotkey_pause.setKeySequence(QKeySequence("Alt+P"))
         self._max_items.setValue(1000)
-        self._persist.setChecked(False)
+        self._persist.setChecked(True)
         self._auto_paste.setChecked(False)
         self._autostart.setChecked(False)
         self._panel_width.setValue(640)

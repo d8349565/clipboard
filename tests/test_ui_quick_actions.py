@@ -87,7 +87,7 @@ def test_old_shortcuts_work_from_search_list_and_buttons(monkeypatch):
         assert activated[-1] == (item, None) and not panel.isVisible()
         panel._show_near_cursor()
         app.processEvents()
-        panel._list_all._pending_drag = (item, Qt.CopyAction)
+        panel._list_all._pending_drag = (item, item)
         panel._list_all._drag_retry.start()
         QTest.keyClick(panel._search, Qt.Key_Escape)
         assert not panel.isVisible()

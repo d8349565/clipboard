@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import shutil
@@ -10,6 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from uuid import uuid4
 
 import win32api
@@ -35,7 +37,7 @@ from .store import ClipboardHistory
 from .themes import apply_application_theme, normalize_theme
 from .ui_panel import ClipPanel
 from .ui_settings import SettingsDialog
-from .win_listener import ClipboardListener, HotkeyEvent
+from .win_listener import ClipboardListener, HotkeyEvent, ShowPanelEvent
 
 
 HOTKEY_TOGGLE_PANEL = 1
@@ -87,6 +89,13 @@ class _Activation:
 class _ClipboardWriteResult:
     activation: _Activation
     sequence: int | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _StartupLoadResult:
+    store: AsyncSQLiteHistoryStore
+    items: list[ClipboardItem] | None = None
     error: str | None = None
 
 
@@ -191,9 +200,9 @@ class ClipHistApp:
         self._register_hotkeys_with_fallback()
 
         if self.settings.persist_enabled:
-            self._enable_persistence(True)
+            self._start_persistence_async()
         self._sync_ui_state()
-        QTimer.singleShot(150, self._prewarm_panel)
+        QTimer.singleShot(50, self._prewarm_panel)
 
     def _prewarm_panel(self) -> None:
         if self._closing:
@@ -287,8 +296,29 @@ class ClipHistApp:
     def _focus_panel_window(self) -> None:
         try:
             hwnd = int(self.panel.winId())
-            if hwnd:
-                win32gui.SetForegroundWindow(hwnd)
+            if not hwnd:
+                return
+            if os.name == "nt":
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                fg = user32.GetForegroundWindow()
+                if fg and int(fg) != hwnd:
+                    fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(int(fg)), None) or 0)
+                    cur_tid = int(kernel32.GetCurrentThreadId() or 0)
+                    if fg_tid and fg_tid != cur_tid:
+                        attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+                        try:
+                            user32.BringWindowToTop(ctypes.c_void_p(hwnd))
+                            user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+                            user32.SetActiveWindow(ctypes.c_void_p(hwnd))
+                        finally:
+                            if attached:
+                                user32.AttachThreadInput(fg_tid, cur_tid, False)
+                        return
+                user32.BringWindowToTop(ctypes.c_void_p(hwnd))
+                user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+                return
+            win32gui.SetForegroundWindow(hwnd)
         except Exception:
             pass
 
@@ -296,7 +326,20 @@ class ClipHistApp:
         if self.panel.isVisible():
             self.panel.hide()
             return
+        if monotonic() - getattr(self.panel, "_last_auto_hide_monotonic", 0.0) < 0.3:
+            return
         self._record_previous_foreground()
+        self._sync_panel_data()
+        self.panel._show_near_cursor()
+        self._focus_panel_window()
+
+    def _show_panel_only(self) -> None:
+        if self._settings_dialog is not None:
+            self._settings_dialog.raise_()
+            self._settings_dialog.activateWindow()
+            return
+        if not self.panel.isVisible():
+            self._record_previous_foreground()
         self._sync_panel_data()
         self.panel._show_near_cursor()
         self._focus_panel_window()
@@ -453,6 +496,10 @@ class ClipHistApp:
                         pass
             return
 
+        if isinstance(evt, _StartupLoadResult):
+            self._handle_startup_load_result(evt)
+            return
+
         if isinstance(evt, _PersistResult):
             self._finish_insert(evt)
             self._schedule_panel_refresh()
@@ -481,6 +528,10 @@ class ClipHistApp:
                 self._mark_data_dirty()
                 if self.panel.isVisible():
                     self._sync_panel_data()
+            return
+
+        if isinstance(evt, ShowPanelEvent):
+            self._show_panel_only()
             return
 
         if isinstance(evt, HotkeyEvent):
@@ -993,7 +1044,9 @@ class ClipHistApp:
         return [(e.fav_id, e.item) for e in self.favorites.entries]
 
     def _toggle_favorite(self, item: ClipboardItem) -> tuple[bool, str | None]:
-        if item.needs_blob_load:
+        favorites = getattr(self, "favorites", None)
+        already_fav = favorites is not None and favorites.contains(item)
+        if item.needs_blob_load and not already_fav:
             cached = self._cached_blob(item)
             if cached is None:
                 self._request_blob_load(item, "favorite")
@@ -1102,6 +1155,61 @@ class ClipHistApp:
             log.debug("关闭旧数据库协调器失败", exc_info=True)
         self._sync_panel_data()
         return True, None
+
+    def _start_persistence_async(self) -> None:
+        if self._store is not None:
+            return
+        db_path = os.path.abspath(self.settings.db_path or default_db_path())
+        candidate: AsyncSQLiteHistoryStore | None = None
+        try:
+            os.makedirs(os.path.dirname(db_path), exist_ok=True)
+            candidate = AsyncSQLiteHistoryStore(db_path)
+            self._store = candidate
+            self._persistence_enabled = True
+            future = candidate.submit("load_recent_slim", self.history.max_items)
+
+            def _loaded(done: Future, expected_store: AsyncSQLiteHistoryStore = candidate) -> None:
+                try:
+                    items = done.result()
+                    self._bridge.event.emit(_StartupLoadResult(expected_store, items=items))
+                except Exception as exc:
+                    self._bridge.event.emit(_StartupLoadResult(expected_store, error=str(exc)))
+
+            future.add_done_callback(_loaded)
+        except Exception:
+            log.exception("启动异步持久化加载失败")
+            if candidate is not None:
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+            self._store = None
+            self._persistence_enabled = False
+
+    def _handle_startup_load_result(self, evt: _StartupLoadResult) -> None:
+        if self._closing or self._store is not evt.store or not self._persistence_enabled:
+            return
+        if evt.error:
+            log.error("异步加载持久化历史失败: %s", evt.error)
+            self._store = None
+            self._persistence_enabled = False
+            try:
+                evt.store.close()
+            except Exception:
+                pass
+            self._sync_ui_state()
+            return
+        loaded = evt.items or []
+        existing = [item for item in self.history.items() if item.db_id is None]
+        existing_fps = {item._fingerprint for item in existing if item._fingerprint}
+        merged = existing + [
+            item for item in loaded if not item._fingerprint or item._fingerprint not in existing_fps
+        ]
+        self.history.reset(merged)
+        self._mark_data_dirty()
+        self._sync_panel_data()
+        if not self.panel.isVisible():
+            self.panel.prewarm()
 
     def _enable_persistence(self, enabled: bool, *, save: bool = True) -> None:
         if enabled and self._store is None:

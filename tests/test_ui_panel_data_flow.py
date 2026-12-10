@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QItemSelectionModel, QMimeData, QPointF, Qt
-from PySide6.QtGui import QDropEvent, QImage
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QPoint, QPointF, Qt
+from PySide6.QtGui import QCursor, QDropEvent, QImage
 from PySide6.QtWidgets import QApplication, QListWidgetItem, QMessageBox
 
 from cliphist.models import ClipboardItem
@@ -199,6 +200,66 @@ def test_favorite_list_drop_reorders_with_mouse_drag_mime() -> None:
 
         drop(None, rect.left() + 8, rect.top() + rect.height() * 0.25)
         assert len(reordered_calls) == 2
+    finally:
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
+
+
+def test_successful_favorite_file_drop_keeps_favorites_open(monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    item = ClipboardItem(datetime.now(timezone.utc), "files", file_paths=("C:/source.txt",)).prepared()
+    panel = ClipPanel(on_activate=lambda *_: None)
+    foreground = os.getpid()
+    mouse_down = False
+
+    class FolderDrop:
+        def __init__(self, source):
+            assert source is panel._list_fav
+
+        def setMimeData(self, mime):
+            assert [url.toLocalFile() for url in mime.urls()] == ["C:/source.txt"]
+
+        def exec(self, actions):
+            nonlocal foreground
+            assert actions == Qt.CopyAction
+            foreground = os.getpid() + 1
+            panel._poll_external_focus()
+            assert panel.isVisible()
+            return Qt.CopyAction
+
+        def target(self):
+            return None
+
+    monkeypatch.setattr("cliphist.ui_panel.QDrag", FolderDrop)
+    monkeypatch.setattr(panel, "_foreground_pid", lambda: foreground)
+    monkeypatch.setattr(panel, "_is_mouse_button_down", lambda: mouse_down)
+
+    try:
+        panel.set_data([], [("fav-0", item)])
+        panel._show_near_cursor()
+        app.processEvents()
+        panel._navigation.setCurrentIndex(1)
+        panel._list_fav.setCurrentRow(0)
+        panel._poll_external_focus()
+
+        panel._list_fav.startDrag(Qt.CopyAction)
+        panel._poll_external_focus()
+
+        assert panel.isVisible()
+        assert panel._tabs.currentIndex() == panel._navigation.currentIndex() == 1
+        panel._show_near_cursor()
+        assert panel._tabs.currentIndex() == panel._navigation.currentIndex() == 1
+
+        # A later outside click should still close the panel.
+        outside = panel.frameGeometry().bottomRight() + QPoint(10, 10)
+        monkeypatch.setattr(QCursor, "pos", lambda: outside)
+        panel._shown_monotonic -= 1
+        mouse_down = True
+        panel._poll_external_focus()
+        assert not panel.isVisible()
+        panel._show_near_cursor()
+        assert panel._tabs.currentIndex() == 0
     finally:
         panel.close()
         panel.deleteLater()

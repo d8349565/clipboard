@@ -66,11 +66,11 @@ def set_clipboard_item(
     if item.item_type == "html":
         plain_text = item.text or ""
         if item.raw_bytes:
-            plain_text = _extract_html_fragment_preview(item.raw_bytes, max_len=12000) or plain_text
+            plain_text = _extract_html_fragment_preview(item.raw_bytes, max_len=65536) or plain_text
     elif item.item_type == "rtf":
         plain_text = item.text or ""
         if item.raw_bytes:
-            plain_text = _rtf_preview(item.raw_bytes, max_len=12000) or plain_text
+            plain_text = _rtf_preview(item.raw_bytes, max_len=65536) or plain_text
     rich_format: int | None = None
     if item.item_type == "html":
         rich_format = win32clipboard.RegisterClipboardFormat(HTML_FORMAT_NAME)

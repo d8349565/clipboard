@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import os
 
 from collections import OrderedDict
@@ -54,7 +55,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from .image_drag import ImageDragStore
+from .favorites import item_fingerprint
+from .image_drag import DragImage, ImageDragStore
 from .models import ClipboardItem
 from .ui_icons import type_icon
 from .themes import dialog_styles, theme_colors
@@ -73,6 +75,22 @@ ROLE_TITLE = int(Qt.UserRole + 3)
 ROLE_SUBTITLE = int(Qt.UserRole + 4)
 
 MIME_FAV_REORDER = "application/x-cliphist-fav-reorder"
+
+_win_user32 = None
+
+
+def _get_win_user32():
+    global _win_user32
+    if _win_user32 is None and os.name == "nt":
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        u.GetWindowThreadProcessId.restype = ctypes.c_uint32
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
+        _win_user32 = u
+    return _win_user32
 
 
 _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
@@ -299,11 +317,18 @@ class HelpDialog(QDialog):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self.parent() is not None:
-            p = self.parent()
-            cx = p.x() + (p.width() - self.width()) // 2
-            cy = p.y() + (p.height() - self.height()) // 2
-            self.move(cx, cy)
+        parent = self.parentWidget()
+        if parent is not None and parent.isVisible():
+            area = (parent.screen() or QGuiApplication.primaryScreen()).availableGeometry()
+            cx = parent.x() + (parent.width() - self.width()) // 2
+            cy = parent.y() + (parent.height() - self.height()) // 2
+        else:
+            area = (QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()).availableGeometry()
+            cx = area.left() + (area.width() - self.width()) // 2
+            cy = area.top() + (area.height() - self.height()) // 2
+        cx = max(area.left(), min(cx, area.right() - self.width() + 1))
+        cy = max(area.top(), min(cy, area.bottom() - self.height() + 1))
+        self.move(cx, cy)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and int(event.position().y()) <= 52:
@@ -328,31 +353,43 @@ class HelpDialog(QDialog):
 
 
 class _ClipListWidget(QListWidget):
+    file_copied_outside = Signal()
     drag_status = Signal(str)
 
     def __init__(self, get_item: Callable[[int], ClipboardItem | None], parent: QWidget | None = None,
                  load_blobs: Callable[[ClipboardItem], ClipboardItem] | None = None,
                  on_reorder: Callable[[str, str, bool], None] | None = None,
-                 image_drag_store: ImageDragStore | None = None) -> None:
+                 image_drag_store: ImageDragStore | None = None,
+                 can_reorder: Callable[[], bool] | None = None) -> None:
         super().__init__(parent)
         self._get_item = get_item
         self._load_blobs = load_blobs
         self._on_reorder = on_reorder
+        self._can_reorder = can_reorder
         self._image_drag_store = image_drag_store or ImageDragStore(self)
-        self._pending_drag: tuple[ClipboardItem, object] | None = None
+        self._pending_drag: tuple[ClipboardItem, ClipboardItem] | None = None
         self._drag_retry = QTimer(self)
         self._drag_retry.setInterval(40)
         self._drag_retry.timeout.connect(self._check_image_drag)
         self._image_drag_store.ready.connect(lambda _key: self._check_image_drag())
         self._drag_wait_loop: QEventLoop | None = None
         self._drag_starting = False
-        self._drag_result = None
+        self._drag_result: DragImage | None = None
         self._drag_error = ""
         self._drag_deadline = 0.0
         self._drop_line: QWidget | None = None
+        self.setAttribute(Qt.WA_InputMethodEnabled, True)
         self.setDragEnabled(True)
         if on_reorder is not None:
             self.setAcceptDrops(True)
+
+    def inputMethodQuery(self, query):  # type: ignore[override]
+        if query == Qt.ImEnabled:
+            return True
+        return super().inputMethodQuery(query)
+
+    def _reorder_allowed(self) -> bool:
+        return self._on_reorder is not None and (self._can_reorder is None or self._can_reorder())
 
     def _reorder_id_at(self, row: int) -> str | None:
         item = self.item(row)
@@ -411,25 +448,28 @@ class _ClipListWidget(QListWidget):
 
     def cancel_pending_drag(self) -> None:
         self._pending_drag = None
+        self._drag_result = None
         self._drag_retry.stop()
         if self._drag_wait_loop is not None:
             self._drag_wait_loop.quit()
         self.drag_status.emit("")
 
     def _check_image_drag(self) -> None:
-        pending = self._pending_drag
-        if pending is None:
+        if self._pending_drag is None:
             return
+        source, image = self._pending_drag
         current = self._get_item(self.currentRow())
-        same_item = current is pending[0] or (current is not None and current._fingerprint and current._fingerprint == pending[0]._fingerprint)
-        if not (QApplication.mouseButtons() & Qt.LeftButton) or not same_item:
+        same_source = current is source or (
+            current is not None and current._fingerprint and current._fingerprint == source._fingerprint
+        )
+        if not (QApplication.mouseButtons() & Qt.LeftButton) or not same_source:
             self.cancel_pending_drag()
             return
         if monotonic() >= self._drag_deadline:
             self._drag_error = "图片准备较慢，请稍后重新拖拽"
         else:
             try:
-                loaded = self._load_blobs(current) if current.needs_blob_load and self._load_blobs else current
+                loaded = self._load_blobs(image) if image.needs_blob_load and self._load_blobs else image
                 if loaded is None or loaded.needs_blob_load:
                     return
                 self._drag_result = self._image_drag_store.request(loaded, _qimage_from_dib)
@@ -439,8 +479,8 @@ class _ClipListWidget(QListWidget):
             if self._drag_wait_loop is not None:
                 self._drag_wait_loop.quit()
 
-    def _wait_for_image(self, item: ClipboardItem, actions):
-        self._pending_drag = (item, actions)
+    def _wait_for_image(self, source: ClipboardItem, image: ClipboardItem, status: str) -> DragImage | None:
+        self._pending_drag = (source, image)
         self._drag_result = None
         self._drag_error = ""
         self._drag_deadline = monotonic() + 10
@@ -450,7 +490,7 @@ class _ClipListWidget(QListWidget):
         try:
             self._check_image_drag()
             if self._pending_drag is not None and self._drag_result is None and not self._drag_error:
-                self.drag_status.emit("正在准备图片…")
+                self.drag_status.emit(status)
                 self.viewport().setCursor(Qt.BusyCursor)
                 self._drag_retry.start()
                 # Keep this mouse gesture alive until exec(); worker completion,
@@ -491,24 +531,21 @@ class _ClipListWidget(QListWidget):
         reorder_id = self._reorder_id_at(row)
 
         mime = QMimeData()
-        image = None
-        copy_only = False
-        if it.item_type in ("text", "html", "rtf"):
-            mime.setText(it.text or "")
-        elif it.item_type == "files":
-            urls = [QUrl.fromLocalFile(p) for p in (it.file_paths or ())]
-            mime.setUrls(urls)
-            copy_only = True
-        elif it.item_type == "image":
-            prepared = self._wait_for_image(it, supportedActions)
-            if prepared is None:
-                if self._drag_error:
-                    self.drag_status.emit(self._drag_error)
+        preview = None
+        copy_only = it.item_type in ("files", "image")
+        if copy_only:
+            payload = self._file_drag_payload(it)
+            if payload is None:
                 return
-            image = prepared.image
-            mime.setUrls([QUrl.fromLocalFile(str(prepared.path))])
-            mime.setImageData(image)
-            copy_only = True
+            urls, preview = payload
+            if not urls:
+                self._start_reorder_drag(reorder_id)
+                return
+            mime.setUrls(urls)
+            if preview is not None:
+                mime.setImageData(preview.image)
+        elif it.item_type in ("text", "html", "rtf"):
+            mime.setText(it.text or "")
         else:
             self._start_reorder_drag(reorder_id)
             return
@@ -518,16 +555,46 @@ class _ClipListWidget(QListWidget):
         self.drag_status.emit("")
         drag = QDrag(self)
         drag.setMimeData(mime)
-        if image is not None:
-            drag.setPixmap(QPixmap.fromImage(prepared.thumbnail))
+        if preview is not None:
+            drag.setPixmap(QPixmap.fromImage(preview.thumbnail))
         # File drags should always behave like copy to avoid moving source files.
         if copy_only:
-            drag.exec(Qt.CopyAction)
+            action = drag.exec(Qt.CopyAction)
+            if action == Qt.CopyAction and drag.target() is None:
+                self.file_copied_outside.emit()
         else:
             drag.exec(supportedActions)
 
+    def _file_drag_payload(self, source: ClipboardItem) -> tuple[list[QUrl], DragImage | None] | None:
+        current = self.currentItem()
+        if current is not None and current.isSelected():
+            rows = sorted(self.row(row_item) for row_item in self.selectedItems())
+            selection = [self._get_item(row) for row in rows]
+        else:
+            selection = [source]
+
+        paths = [
+            path
+            for item in selection if item is not None and item.item_type == "files"
+            for path in (item.file_paths or ())
+        ]
+        images = [item for item in selection if item is not None and item.item_type == "image"]
+        image_count = len(images)
+        preview = None
+        for index, image in enumerate(images, 1):
+            status = "正在准备图片…" if image_count == 1 else f"正在准备图片 {index}/{image_count}…"
+            prepared = self._wait_for_image(source, image, status)
+            if prepared is None:
+                return None
+            if image_count == 1 and not paths:
+                preview = prepared
+            paths.append(str(prepared.path))
+
+        urls = [QUrl.fromLocalFile(path) for path in dict.fromkeys(paths)]
+        return urls, preview
+
     def dragEnterEvent(self, event):  # type: ignore[override]
-        if self._on_reorder is not None and event.mimeData().hasFormat(MIME_FAV_REORDER):
+        if self._reorder_allowed() and event.mimeData().hasFormat(MIME_FAV_REORDER):
             if event.possibleActions() & Qt.MoveAction:
                 event.setDropAction(Qt.MoveAction)
             event.accept()
@@ -535,7 +602,8 @@ class _ClipListWidget(QListWidget):
             event.ignore()
 
     def dragMoveEvent(self, event):  # type: ignore[override]
-        if self._on_reorder is None or not event.mimeData().hasFormat(MIME_FAV_REORDER):
+        if not self._reorder_allowed() or not event.mimeData().hasFormat(MIME_FAV_REORDER):
+            self._hide_drop_line()
             event.ignore()
             return
         pos = event.position().toPoint()
@@ -560,7 +628,7 @@ class _ClipListWidget(QListWidget):
 
     def dropEvent(self, event):  # type: ignore[override]
         self._hide_drop_line()
-        if self._on_reorder is None or not event.mimeData().hasFormat(MIME_FAV_REORDER):
+        if not self._reorder_allowed() or not event.mimeData().hasFormat(MIME_FAV_REORDER):
             event.ignore()
             return
         anchor = self._reorder_anchor_at(event.position().toPoint())
@@ -1108,6 +1176,18 @@ class ClipPanel(QWidget):
         self._preview_hover = False
         self._active_category: str = "all"  # "all", "text", "image", "files", "link", "html", "rtf"
         self._panel_closed = False
+        self._was_active: bool = False
+        self._keep_open_after_favorite_drop = False
+        self._last_auto_hide_monotonic: float = 0.0
+        self._shown_monotonic: float = 0.0
+        self._prev_mouse_down: bool = False
+        self._auto_hide_timer = QTimer(self)
+        self._auto_hide_timer.setSingleShot(True)
+        self._auto_hide_timer.setInterval(0)
+        self._auto_hide_timer.timeout.connect(self._auto_hide_if_inactive)
+        self._focus_watch_timer = QTimer(self)
+        self._focus_watch_timer.setInterval(50)
+        self._focus_watch_timer.timeout.connect(self._poll_external_focus)
         self._visual_blob_pending: set[tuple] = set()
         self._visual_blob_waiting: set[tuple] = set()
         self._visual_blob_cache: OrderedDict[tuple, ClipboardItem] = OrderedDict()
@@ -1199,6 +1279,7 @@ class ClipPanel(QWidget):
             load_blobs=self._load_blobs,
             on_reorder=self._on_fav_reorder_drop if self._reorder_favorites is not None else None,
             image_drag_store=self._image_drag_store,
+            can_reorder=self._can_reorder_favorites,
         )
         self._list_fav.setUniformItemSizes(True)
         self._list_fav.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -1216,6 +1297,7 @@ class ClipPanel(QWidget):
         self._list_fav.currentItemChanged.connect(lambda *_: self._update_preview())
         self._list_fav.currentItemChanged.connect(lambda *_: self._sync_tooltips())
         self._list_fav.itemSelectionChanged.connect(self._sync_tooltips)
+        self._list_fav.file_copied_outside.connect(self._on_favorite_file_copied)
         self._list_fav.installEventFilter(self)
         self._list_fav.setContextMenuPolicy(Qt.CustomContextMenu)
         self._list_fav.customContextMenuRequested.connect(lambda pos: self._show_context_menu(self._list_fav, pos))
@@ -1452,7 +1534,10 @@ class ClipPanel(QWidget):
         self._btn_preview_mode.setText("预览")
         self._btn_preview_mode.setToolTip("空格切换小窗预览；Ctrl+悬停临时预览")
         self._sync_tooltips()
-        QApplication.instance().installEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            app.applicationStateChanged.connect(self._on_application_state_changed)
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
@@ -1482,7 +1567,7 @@ class ClipPanel(QWidget):
             self._apply_filter()
 
     def prewarm(self) -> None:
-        """Warm up native window handle and SVG icon cache away from Alt+C."""
+        """Warm up native window handle, layout, font shaping, and SVG icon cache away from Alt+C."""
         if self._panel_closed:
             return
         try:
@@ -1495,6 +1580,14 @@ class ClipPanel(QWidget):
             type_icon(kind, colors["muted"], 24, dpr)
         type_icon("star", colors["muted"], 20, dpr, False)
         type_icon("star", colors["accent"], 20, dpr, True)
+        if not self.isVisible():
+            try:
+                if self._tab_dirty[0] or (self._all_items and self._list_all.count() == 0):
+                    self._apply_filter(reset_selection=True)
+                self.ensurePolished()
+                self.grab()
+            except Exception:
+                pass
 
     def apply_configured_size(self, width: int, height: int) -> None:
         self._programmatic_resize = True
@@ -1646,19 +1739,20 @@ class ClipPanel(QWidget):
         self._show_near_cursor()
 
     def _show_near_cursor(self) -> None:
-        self._filter_timer.stop()
-        self._search.blockSignals(True)
-        self._search.setText("")
-        self._search.blockSignals(False)
-        self._active_category = "all"
-        self._sync_more_types()
-        self._tabs.blockSignals(True)
-        self._tabs.setCurrentIndex(0)
-        self._tabs.blockSignals(False)
-        self._all_page = 0
-        self._fav_page = 0
-        self._navigation.setCurrentIndex(0)
-        self._apply_filter(reset_selection=True)
+        if not self._keep_open_after_favorite_drop:
+            self._filter_timer.stop()
+            self._search.blockSignals(True)
+            self._search.setText("")
+            self._search.blockSignals(False)
+            self._active_category = "all"
+            self._sync_more_types()
+            self._tabs.blockSignals(True)
+            self._tabs.setCurrentIndex(0)
+            self._tabs.blockSignals(False)
+            self._all_page = 0
+            self._fav_page = 0
+            self._navigation.setCurrentIndex(0)
+            self._apply_filter(reset_selection=True)
 
         cursor_pos = QCursor.pos()
         screen = QGuiApplication.screenAt(cursor_pos) or QGuiApplication.primaryScreen()
@@ -1668,9 +1762,16 @@ class ClipPanel(QWidget):
         y = max(screen_geo.top(), min(cursor_pos.y() + 18, screen_geo.bottom() + 1 - self.height()))
         self.move(x, y)
 
+        self._auto_hide_timer.stop()
+        self._was_active = False
+        self._shown_monotonic = monotonic()
+        self._prev_mouse_down = self._is_mouse_button_down()
+        self._focus_watch_timer.start()
         self.show()
         self.raise_()
         self.activateWindow()
+        if self.isActiveWindow():
+            self._was_active = True
         self._search.setFocus()
         QTimer.singleShot(0, self._search.setFocus)
 
@@ -1751,9 +1852,16 @@ class ClipPanel(QWidget):
     def showEvent(self, event) -> None:  # type: ignore[override]
         self._panel_closed = False
         self._image_decode.reopen()
+        self._shown_monotonic = monotonic()
+        self._prev_mouse_down = self._is_mouse_button_down()
+        self._focus_watch_timer.start()
         super().showEvent(event)
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._auto_hide_timer.stop()
+        self._focus_watch_timer.stop()
+        self._was_active = False
+        self._keep_open_after_favorite_drop = False
         for widget in (self._list_all, self._list_fav):
             widget.cancel_pending_drag()
         self._visual_blob_pending.clear()
@@ -1762,8 +1870,106 @@ class ClipPanel(QWidget):
         self._close_preview()
         super().hideEvent(event)
 
+    def changeEvent(self, event) -> None:  # type: ignore[override]
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange:
+            if self.isActiveWindow():
+                self._was_active = True
+                self._keep_open_after_favorite_drop = False
+                self._auto_hide_timer.stop()
+            elif self._was_active and self.isVisible():
+                self._auto_hide_timer.start()
+
+    def _on_application_state_changed(self, state: Qt.ApplicationState) -> None:
+        if state != Qt.ApplicationState.ApplicationActive and self._was_active and self.isVisible():
+            self._auto_hide_timer.start()
+
+    def _on_favorite_file_copied(self) -> None:
+        if self.isVisible() and self._tabs.currentIndex() == 1:
+            # The drop target can keep foreground focus until the next click.
+            self._keep_open_after_favorite_drop = True
+            self._auto_hide_timer.stop()
+
+    def _foreground_pid(self) -> int | None:
+        if os.name != "nt":
+            return None
+        try:
+            u = _get_win_user32()
+            if u is None:
+                return None
+            fg = u.GetForegroundWindow()
+            if not fg:
+                return None
+            pid = ctypes.c_uint32(0)
+            u.GetWindowThreadProcessId(ctypes.c_void_p(int(fg)), ctypes.byref(pid))
+            return int(pid.value) or None
+        except Exception:
+            return None
+
+    def _is_mouse_button_down(self) -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            u = _get_win_user32()
+            if u is None:
+                return False
+            return bool((u.GetAsyncKeyState(0x01) & 0x8000) or (u.GetAsyncKeyState(0x02) & 0x8000))
+        except Exception:
+            return False
+
+    def _poll_external_focus(self) -> None:
+        if self._panel_closed or not self.isVisible():
+            self._focus_watch_timer.stop()
+            return
+        mouse_down = self._is_mouse_button_down()
+        new_click = mouse_down and not self._prev_mouse_down
+        self._prev_mouse_down = mouse_down
+
+        fg_pid = self._foreground_pid()
+        my_pid = os.getpid()
+        if fg_pid == my_pid:
+            self._was_active = True
+        elif fg_pid is not None and self._was_active and not self._keep_open_after_favorite_drop:
+            self._auto_hide_if_inactive(force_external=True)
+            return
+
+        if new_click and monotonic() - self._shown_monotonic >= 0.12:
+            cursor = QCursor.pos()
+            in_panel = self.frameGeometry().contains(cursor)
+            in_preview = self._preview_popup.isVisible() and self._preview_popup.frameGeometry().contains(cursor)
+            if not in_panel and not in_preview:
+                self._auto_hide_if_inactive(force_external=True)
+
+    def _auto_hide_if_inactive(self, *, force_external: bool = False) -> None:
+        if self._panel_closed or not self.isVisible():
+            return
+        if not force_external and (
+            self._keep_open_after_favorite_drop or not self._was_active or self.isActiveWindow()
+        ):
+            return
+        if self._list_all._drag_starting or self._list_fav._drag_starting:
+            return
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+            return
+        active = QApplication.activeWindow()
+        if active is not None:
+            if not force_external and (active is self or active is self._preview_popup):
+                return
+            if active is not self and (self.isAncestorOf(active) or active.parentWidget() is self):
+                return
+        self._last_auto_hide_monotonic = monotonic()
+        self.hide()
+
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._panel_closed = True
+        self._auto_hide_timer.stop()
+        self._focus_watch_timer.stop()
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.applicationStateChanged.disconnect(self._on_application_state_changed)
+            except (RuntimeError, TypeError):
+                pass
         self._filter_timer.stop()
         self._preview_resize_timer.stop()
         self._resize_save_timer.stop()
@@ -1817,9 +2023,37 @@ class ClipPanel(QWidget):
                         if widget_item is not None:
                             if event.type() == QEvent.Type.MouseButtonDblClick:
                                 self._ignore_star_release = True
+                            elif widget is self._list_fav:
+                                fav_id = widget_item.data(ROLE_FAV_ID)
+                                if isinstance(fav_id, str) and (
+                                    self._remove_favorites is not None or self._remove_favorite is not None
+                                ):
+                                    self._confirm_and_remove_favorites([fav_id])
+                                elif (
+                                    QMessageBox.question(
+                                        self,
+                                        "移出收藏",
+                                        "确定将所选 1 条内容移出收藏夹吗？\n\n历史记录中的相同内容不会被删除。",
+                                        QMessageBox.Yes | QMessageBox.No,
+                                        QMessageBox.No,
+                                    )
+                                    == QMessageBox.Yes
+                                ):
+                                    self._toggle_item_favorite(widget_item.data(ROLE_ITEM))
                             else:
                                 self._toggle_item_favorite(widget_item.data(ROLE_ITEM))
                             return True
+
+        if (
+            event.type() == QEvent.Type.InputMethod
+            and obj in (self._list_all, self._list_fav)
+            and self._panel_has_focus()
+        ):
+            committed = event.commitString()
+            if committed:
+                self._search.setFocus()
+                self._search.insert(committed)
+                return True
 
         if event.type() == QEvent.Type.KeyPress:
             key = event.key()
@@ -2435,11 +2669,9 @@ class ClipPanel(QWidget):
         current = self._fav_id_at_current_row()
         return [current] if current else []
 
-    def _remove_selected_favorites(self) -> None:
-        fav_ids = self._selected_favorite_ids()
+    def _confirm_and_remove_favorites(self, fav_ids: list[str]) -> bool:
         if not fav_ids:
-            return
-
+            return False
         count = len(fav_ids)
         reply = QMessageBox.question(
             self,
@@ -2449,8 +2681,7 @@ class ClipPanel(QWidget):
             QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
-            return
-
+            return False
         if self._remove_favorites is not None:
             ok, msg = self._remove_favorites(fav_ids)
         elif self._remove_favorite is not None:
@@ -2458,16 +2689,20 @@ class ClipPanel(QWidget):
             ok = all(result[0] for result in results)
             msg = next((result[1] for result in results if not result[0]), None)
         else:
-            return
+            return False
         if not ok:
             QMessageBox.warning(self, "移出失败", msg or "收藏内容更新失败")
-            return
+            return False
         if self._get_favorites is not None:
             try:
                 self._favorites = self._get_favorites()
             except Exception:
                 pass
         self._apply_filter()
+        return True
+
+    def _remove_selected_favorites(self) -> None:
+        self._confirm_and_remove_favorites(self._selected_favorite_ids())
 
     def _move_selected_favorites_to_top(self) -> None:
         if self._tabs.currentIndex() != 1 or self._reorder_favorites is None:
@@ -2526,8 +2761,15 @@ class ClipPanel(QWidget):
         self._tabs.setCurrentIndex(1)
         self._list_fav.setCurrentRow(target % self._PAGE_SIZE)
 
+    def _can_reorder_favorites(self) -> bool:
+        return (
+            self._reorder_favorites is not None
+            and not (self._search.text() or "").strip()
+            and self._active_category == "all"
+        )
+
     def _on_fav_reorder_drop(self, src_id: str, anchor_id: str, after: bool) -> None:
-        if self._reorder_favorites is None:
+        if not self._can_reorder_favorites():
             return
         full_ids = [fav_id for fav_id, _ in self._favorites]
         if src_id not in full_ids or anchor_id not in full_ids or anchor_id == src_id:
@@ -2568,8 +2810,6 @@ class ClipPanel(QWidget):
         if it is None:
             return None
         try:
-            from .favorites import item_fingerprint
-
             fid = item_fingerprint(it)
         except Exception:
             fid = None

@@ -10,10 +10,13 @@ from .models import ClipboardItem, content_fingerprint
 
 
 class ClipboardHistory:
-    def __init__(self, max_items: int = 200) -> None:
+    def __init__(self, max_items: int = 200, max_blob_bytes: int = 256 * 1024 * 1024) -> None:
         if max_items <= 0:
             raise ValueError("max_items must be > 0")
+        if max_blob_bytes < 0:
+            raise ValueError("max_blob_bytes must be >= 0")
         self._max_items = max_items
+        self._max_blob_bytes = max_blob_bytes
         self._items: Deque[ClipboardItem] = deque(maxlen=max_items)
         self._lock = RLock()
 
@@ -35,11 +38,33 @@ class ClipboardHistory:
         with self._lock:
             self._items = deque(items[: self._max_items], maxlen=self._max_items)
 
+    @staticmethod
+    def _item_blob_bytes(item: ClipboardItem) -> int:
+        return len(item.raw_bytes or b"") + len(item.image_bytes or b"")
+
+    def _enforce_blob_budget(self) -> None:
+        if len(self._items) <= 1:
+            return
+        total = sum(self._item_blob_bytes(item) for item in self._items)
+        if total <= self._max_blob_bytes:
+            return
+        items_list = list(self._items)
+        newest = items_list[0]
+        kept_reversed: list[ClipboardItem] = []
+        for item in reversed(items_list[1:]):
+            blob_size = self._item_blob_bytes(item)
+            if total > self._max_blob_bytes and blob_size > 0:
+                total -= blob_size
+                continue
+            kept_reversed.append(item)
+        self._items = deque([newest, *reversed(kept_reversed)], maxlen=self._max_items)
+
     def add(self, item: ClipboardItem) -> bool:
         with self._lock:
             if self._items and self._items[0].dedupe_key() == item.dedupe_key():
                 return False
             self._items.appendleft(item)
+            self._enforce_blob_budget()
             return True
 
     def clear(self) -> None:

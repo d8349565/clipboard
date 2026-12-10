@@ -22,11 +22,17 @@ MOD_NOREPEAT = getattr(win32con, "MOD_NOREPEAT", 0x4000)
 WM_CLIPBOARDUPDATE = 0x031D
 WM_APP_REGISTER_HOTKEY = win32con.WM_APP + 1
 WM_APP_UNREGISTER_HOTKEY = win32con.WM_APP + 2
+WM_APP_SHOW_PANEL = win32con.WM_APP + 3
 
 
 @dataclass(frozen=True, slots=True)
 class HotkeyEvent:
     hotkey_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class ShowPanelEvent:
+    pass
 
 
 EventCallback = Callable[[object], None]
@@ -182,6 +188,13 @@ class ClipboardListener:
 
         if msg == WM_CLIPBOARDUPDATE:
             self._schedule_capture()
+            return 0
+
+        if msg == WM_APP_SHOW_PANEL:
+            try:
+                self._on_event(ShowPanelEvent())
+            except Exception:
+                log.debug("激活面板事件回调异常", exc_info=True)
             return 0
 
         if msg == win32con.WM_HOTKEY:

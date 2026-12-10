@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QBuffer, QIODevice, QTimer, Qt
+from PySide6.QtCore import QBuffer, QIODevice, QPoint, QTimer, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QAbstractItemView, QListWidgetItem
@@ -12,9 +12,9 @@ from cliphist.models import ClipboardItem
 from cliphist.ui_panel import MIME_FAV_REORDER, ROLE_FAV_ID, ROLE_ITEM, _ClipListWidget
 
 
-def _image_item():
+def _image_item(color=0xFF336699):
     image = QImage(48, 32, QImage.Format_RGB32)
-    image.fill(0xFF336699)
+    image.fill(color)
     buffer = QBuffer()
     buffer.open(QIODevice.WriteOnly)
     assert image.save(buffer, "BMP")
@@ -28,6 +28,66 @@ def _wait(app, predicate):
         time.sleep(0.005)
     app.processEvents()
     assert predicate()
+
+
+@pytest.mark.parametrize("selection", ["files", "images", "mixed"])
+def test_drag_from_selected_row_copies_all_selected_files_and_images(monkeypatch, selection):
+    app = QApplication.instance() or QApplication([])
+    file_records = [] if selection == "images" else [("C:/first.txt", "C:/second.txt"), ("C:/second.txt", "C:/third.txt")]
+    items = [
+        ClipboardItem(ClipboardItem.now_utc(), "files", file_paths=paths).prepared()
+        for paths in file_records
+    ]
+    colors = [] if selection == "files" else [0xFF336699, 0xFF007733, 0xFF883311]
+    items.extend(_image_item(color) for color in colors)
+    drops = []
+
+    class Drag:
+        def __init__(self, _source):
+            pass
+
+        def setMimeData(self, mime):
+            self.mime = mime
+
+        def setPixmap(self, _pixmap):
+            pass
+
+        def exec(self, actions):
+            drops.append((self.mime, actions))
+            return Qt.IgnoreAction
+
+    monkeypatch.setattr("cliphist.ui_panel.QDrag", Drag)
+    monkeypatch.setattr(QApplication, "mouseButtons", lambda: Qt.LeftButton)
+    widget = _ClipListWidget(lambda row: items[row] if 0 <= row < len(items) else None)
+    widget.setSelectionMode(QAbstractItemView.ExtendedSelection)
+    widget.resize(320, 240)
+    for index in range(len(items)):
+        widget.addItem(QListWidgetItem(f"item {index}"))
+    widget.show()
+    app.processEvents()
+
+    try:
+        for index in range(len(items)):
+            position = widget.visualItemRect(widget.item(index)).center()
+            QTest.mouseClick(widget.viewport(), Qt.LeftButton, Qt.ControlModifier, pos=position)
+        assert len(widget.selectedItems()) == len(items)
+
+        QTest.mousePress(widget.viewport(), Qt.LeftButton, pos=position)
+        QTest.mouseMove(widget.viewport(), position + QPoint(40, 0))
+        QTest.mouseRelease(widget.viewport(), Qt.LeftButton, pos=position)
+
+        assert len(drops) == 1
+        mime, actions = drops[0]
+        assert actions == Qt.CopyAction
+        assert not mime.hasImage()
+        paths = [url.toLocalFile() for url in mime.urls()]
+        file_paths = ["C:/first.txt", "C:/second.txt", "C:/third.txt"] if file_records else []
+        assert paths[:len(file_paths)] == file_paths
+        assert [QImage(path).pixel(0, 0) for path in paths[len(file_paths):]] == colors
+    finally:
+        widget.close()
+        widget.deleteLater()
+        app.processEvents()
 
 
 @pytest.mark.parametrize("favorite,lazy", [(False, False), (True, False), (False, True)])
@@ -56,6 +116,9 @@ def test_image_drag_exports_full_size_png_and_keeps_file_after_drop(monkeypatch,
         def exec(self, actions):
             calls.append((self.mime, actions))
             return Qt.CopyAction
+
+        def target(self):
+            return None
 
     monkeypatch.setattr(ui_panel, "QDrag", Drag)
     monkeypatch.setattr(ui_panel, "_qimage_from_dib", decoding)
@@ -129,6 +192,9 @@ def test_first_drag_keeps_original_mouse_gesture_until_file_is_ready(monkeypatch
         def exec(self, _actions):
             calls.append((returned, widget.state(), self.mime.hasUrls()))
             return Qt.CopyAction
+
+        def target(self):
+            return None
 
     monkeypatch.setattr("cliphist.ui_panel.QDrag", Drag)
     monkeypatch.setattr(QApplication, "mouseButtons", lambda: Qt.LeftButton)

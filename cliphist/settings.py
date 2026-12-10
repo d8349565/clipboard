@@ -18,7 +18,7 @@ MAX_ITEMS_LIMIT: int = 10000
 @dataclass(frozen=True, slots=True)
 class AppSettings:
     max_items: int = 1000
-    persist_enabled: bool = False
+    persist_enabled: bool = True
     auto_paste: bool = False
     autostart_enabled: bool = False
     db_path: str | None = None
@@ -54,7 +54,7 @@ def load_settings() -> AppSettings:
     if max_items <= 0:
         max_items = 1000
     max_items = min(max_items, MAX_ITEMS_LIMIT)
-    persist_enabled = bool(data.get("persist_enabled", False))
+    persist_enabled = bool(data.get("persist_enabled", True))
     auto_paste = bool(data.get("auto_paste", False))
     autostart_enabled = bool(data.get("autostart_enabled", is_autostart_enabled()))
     db_path = data.get("db_path") or None

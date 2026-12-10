@@ -20,6 +20,10 @@ from .text_util import (
 
 HTML_FORMAT_NAME: Final[str] = "HTML Format"
 RTF_FORMAT_NAME: Final[str] = "Rich Text Format"
+_EXCLUDE_MONITOR_FMT_NAME: Final[str] = "ExcludeClipboardContentFromMonitorProcessing"
+_VIEWER_IGNORE_FMT_NAME: Final[str] = "Clipboard Viewer Ignore"
+_CAN_INCLUDE_HISTORY_FMT_NAME: Final[str] = "CanIncludeInClipboardHistory"
+MAX_RICH_TEXT_LEN: Final[int] = 65536
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +36,9 @@ class OversizedClipboardNotice:
 
 _cached_html_fmt: int | None = None
 _cached_rtf_fmt: int | None = None
+_cached_exclude_monitor_fmt: int | None = None
+_cached_viewer_ignore_fmt: int | None = None
+_cached_can_include_history_fmt: int | None = None
 
 
 def _get_html_fmt() -> int:
@@ -46,6 +53,51 @@ def _get_rtf_fmt() -> int:
     if _cached_rtf_fmt is None:
         _cached_rtf_fmt = win32clipboard.RegisterClipboardFormat(RTF_FORMAT_NAME)
     return _cached_rtf_fmt
+
+
+def _get_exclude_monitor_fmt() -> int:
+    global _cached_exclude_monitor_fmt
+    if _cached_exclude_monitor_fmt is None:
+        _cached_exclude_monitor_fmt = win32clipboard.RegisterClipboardFormat(_EXCLUDE_MONITOR_FMT_NAME)
+    return _cached_exclude_monitor_fmt
+
+
+def _get_viewer_ignore_fmt() -> int:
+    global _cached_viewer_ignore_fmt
+    if _cached_viewer_ignore_fmt is None:
+        _cached_viewer_ignore_fmt = win32clipboard.RegisterClipboardFormat(_VIEWER_IGNORE_FMT_NAME)
+    return _cached_viewer_ignore_fmt
+
+
+def _get_can_include_history_fmt() -> int:
+    global _cached_can_include_history_fmt
+    if _cached_can_include_history_fmt is None:
+        _cached_can_include_history_fmt = win32clipboard.RegisterClipboardFormat(_CAN_INCLUDE_HISTORY_FMT_NAME)
+    return _cached_can_include_history_fmt
+
+
+def _is_clipboard_excluded() -> bool:
+    for get_fmt in (_get_exclude_monitor_fmt, _get_viewer_ignore_fmt):
+        try:
+            fmt = get_fmt()
+            if fmt and win32clipboard.IsClipboardFormatAvailable(fmt):
+                return True
+        except Exception:
+            log.debug("检查剪贴板隐私标记失败", exc_info=True)
+    try:
+        can_fmt = _get_can_include_history_fmt()
+        if can_fmt and win32clipboard.IsClipboardFormatAvailable(can_fmt):
+            raw = win32clipboard.GetClipboardData(can_fmt)
+            if isinstance(raw, int):
+                return raw == 0
+            data = _to_bytes(raw)
+            if data and len(data) >= 4:
+                return int.from_bytes(data[:4], "little") == 0
+            if data:
+                return int.from_bytes(data, "little") == 0
+    except Exception:
+        log.debug("检查 CanIncludeInClipboardHistory 失败", exc_info=True)
+    return False
 
 
 def _to_bytes(v: object) -> bytes | None:
@@ -147,6 +199,8 @@ def capture_clipboard(
     with open_clipboard(hwnd):
         if skip_own_writes and hwnd and clipboard_is_owned_by(hwnd):
             return None
+        if _is_clipboard_excluded():
+            return None
         if win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP):
             try:
                 file_paths = tuple(win32clipboard.GetClipboardData(win32con.CF_HDROP))
@@ -183,7 +237,7 @@ def capture_clipboard(
             if not raw:
                 continue
 
-            preview = preview_of(raw, empty="")
+            preview = preview_of(raw, max_len=MAX_RICH_TEXT_LEN, empty="")
             keep_raw = len(raw) <= MAX_RICH_RAW_BYTES
             if not keep_raw:
                 log.warning("%s payload exceeds limit (%d bytes)", kind.upper(), len(raw))

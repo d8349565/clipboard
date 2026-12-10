@@ -47,7 +47,8 @@ if (-not (Test-Path $iconPath)) {
 # 3. Clean old build output
 Write-Host "Cleaning old build output..."
 Remove-Item -Recurse -Force "$projectRoot\build" -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force "$projectRoot\dist" -ErrorAction SilentlyContinue
+Remove-Item -Force "$projectRoot\dist\ClipHist.exe" -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "$projectRoot\dist\ClipHist" -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force "$projectRoot\ClipHist.spec" -ErrorAction SilentlyContinue
 
 $pyinstallerArgs = @(

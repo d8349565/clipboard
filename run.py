@@ -2,6 +2,7 @@ import os
 import sys
 import ctypes
 import logging
+import time
 from logging.handlers import RotatingFileHandler
 
 
@@ -36,6 +37,7 @@ _configure_logging()
 
 _SINGLE_INSTANCE_MUTEX = "Local\\ClipHist.SingleInstance"
 _ERROR_ALREADY_EXISTS = 183
+_WM_APP_SHOW_PANEL = 0x8000 + 3
 _mutex_handle: int | None = None
 
 
@@ -100,9 +102,50 @@ def _load_app():
     return ClipHistApp
 
 
+def _activate_existing_instance() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        find_window = user32.FindWindowW
+        find_window.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        find_window.restype = ctypes.c_void_p
+
+        get_pid = user32.GetWindowThreadProcessId
+        get_pid.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        get_pid.restype = ctypes.c_uint32
+
+        allow_fg = user32.AllowSetForegroundWindow
+        allow_fg.argtypes = [ctypes.c_uint32]
+        allow_fg.restype = ctypes.c_int
+
+        post_msg = user32.PostMessageW
+        post_msg.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        post_msg.restype = ctypes.c_int
+
+        hwnd = None
+        for attempt in range(5):
+            hwnd = find_window("ClipHistHiddenWindow", "ClipHistHiddenWindow")
+            if hwnd:
+                break
+            if attempt < 4:
+                time.sleep(0.06)
+        if not hwnd:
+            return False
+
+        pid = ctypes.c_uint32(0)
+        get_pid(hwnd, ctypes.byref(pid))
+        if pid.value:
+            allow_fg(pid.value)
+        return bool(post_msg(hwnd, _WM_APP_SHOW_PANEL, 0, 0))
+    except Exception:
+        return False
+
+
 def main() -> None:
     if not _acquire_single_instance():
-        _msgbox("ClipHist 已在运行中。\n\n请查看系统托盘区域的 ClipHist 图标。")
+        if not _activate_existing_instance():
+            _msgbox("ClipHist 已在运行中。\n\n请查看系统托盘区域的 ClipHist 图标。")
         raise SystemExit(0)
 
     ClipHistApp = _load_app()
