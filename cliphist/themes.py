@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -11,24 +12,30 @@ THEME_NAMES = {"system": "跟随系统", "light": "灰白", "blue": "雾蓝", "d
 
 _PALETTES = {
     "light": {
-        "surface": "#FFFFFF", "surface_alt": "#F7F7F8", "text": "#202124",
-        "muted": "#62666D", "border": "#DDE0E5", "hover": "#F1F2F4",
-        "selection": "#E9EBEF", "accent": "#30343B", "accent_text": "#FFFFFF",
-        "accent_hover": "#454B54", "accent_pressed": "#1D2025",
-        "danger": "#B42332", "danger_bg": "#FFF0F1", "disabled": "#8B9099",
+        "surface": "#FFFFFF", "surface_alt": "#F5F7FA", "text": "#1B263B",
+        "muted": "#586579", "border": "#D9E0E9", "hover": "#F3F6FA",
+        "selection": "#EAF2FF", "accent": "#255CC7", "accent_text": "#FFFFFF",
+        "accent_hover": "#1B4FB7", "accent_pressed": "#123F9B",
+        "star": "#B46B0C", "online": "#138559", "rule": "#E7EBF1",
+        "icon": "#50678B", "tile": "#EEF3FA", "key": "#FFFFFF", "outline": "#B1CBFA",
+        "danger": "#B42332", "danger_bg": "#FFF0F1", "disabled": "#8592A5",
     },
     "blue": {
-        "surface": "#FBFCFE", "surface_alt": "#F1F4F8", "text": "#243347",
-        "muted": "#58687D", "border": "#D8E1EC", "hover": "#EFF3F9",
-        "selection": "#E5EDF8", "accent": "#365F94", "accent_text": "#FFFFFF",
-        "accent_hover": "#284E80", "accent_pressed": "#203F69",
-        "danger": "#B42332", "danger_bg": "#FFF0F1", "disabled": "#8693A4",
+        "surface": "#F6FAFF", "surface_alt": "#EAF1FA", "text": "#1C324D",
+        "muted": "#4E647C", "border": "#CDDBED", "hover": "#EAF2FC",
+        "selection": "#DFECFC", "accent": "#245A9F", "accent_text": "#FFFFFF",
+        "accent_hover": "#1C4C8E", "accent_pressed": "#173E73",
+        "star": "#A9610C", "online": "#137C65", "rule": "#DDE7F4",
+        "icon": "#40628B", "tile": "#E6EFFA", "key": "#FFFFFF", "outline": "#ADC9EB",
+        "danger": "#B42332", "danger_bg": "#FFF0F1", "disabled": "#7D8FA6",
     },
     "dark": {
-        "surface": "#24272C", "surface_alt": "#2B2F35", "text": "#F0F2F5",
-        "muted": "#B2BAC6", "border": "#454C57", "hover": "#30353D",
-        "selection": "#363F4D", "accent": "#B4C7EA", "accent_text": "#1E293C",
-        "accent_hover": "#C5D4EF", "accent_pressed": "#9FB8E2",
+        "surface": "#191F2A", "surface_alt": "#242D3B", "text": "#F0F4FA",
+        "muted": "#B2BFD2", "border": "#39475D", "hover": "#232D3D",
+        "selection": "#223956", "accent": "#95BEFF", "accent_text": "#102447",
+        "accent_hover": "#B0CFFF", "accent_pressed": "#7BACFA",
+        "star": "#F2BD60", "online": "#59D29F", "rule": "#2D394A",
+        "icon": "#B3C9ED", "tile": "#263449", "key": "#273448", "outline": "#466593",
         "danger": "#FFAFB7", "danger_bg": "#493038", "disabled": "#8993A1",
     },
 }
@@ -68,7 +75,6 @@ def theme_colors(mode: str = "system") -> dict[str, str]:
         mode = "dark" if _system_dark() else "light"
     return dict(_PALETTES[mode])
 
-
 def apply_application_theme(app: QApplication, mode: str) -> None:
     from PySide6.QtGui import QColor, QPalette
 
@@ -105,30 +111,47 @@ def apply_application_theme(app: QApplication, mode: str) -> None:
 
 def dialog_styles(mode: str = "system") -> str:
     c = theme_colors(mode)
+    icons = (Path(__file__).resolve().parent.parent / "assets" / "ui").as_posix()
     return f"""
-        QDialog {{ color: {c['text']}; font-family: "Microsoft YaHei";
-            font-size: 14px; }}
+        QWidget {{ color: {c['text']}; font-family: "Microsoft YaHei"; font-size: 14px; }}
+        QDialog {{ background: {c['surface']}; }}
+        QDialog[frameless="true"] {{ background: transparent; }}
         #settingsCard, #helpCard {{ background: {c['surface']};
             border: 1px solid {c['border']}; border-radius: 14px; }}
         QLabel, QCheckBox {{ color: {c['text']}; background: transparent; }}
         #settingsTitle, #helpTitle {{ font-size: 18px; font-weight: 600; }}
-        #settingsSection {{ font-weight: 600; padding-top: 4px; }}
+        #settingsSection {{ font-weight: 600; font-size: 15px; }}
+        #error {{ color: {c['danger']}; font-size: 13px; }}
+        #settingsRule {{ background: {c['rule']}; border: 0; }}
         #settingsHint, #helpFooter, #helpVer {{ color: {c['muted']}; font-size: 12px; }}
         QScrollArea, #settingsContent, #helpContent {{ background: {c['surface']}; border: 0; }}
         QLineEdit, QSpinBox, QComboBox, QKeySequenceEdit, QPlainTextEdit {{
             color: {c['text']}; background: {c['surface_alt']};
-            border: 1px solid {c['border']}; border-radius: 6px;
+            border: 1px solid {c['border']}; border-radius: 8px;
             padding: 7px 10px; selection-background-color: {c['accent']};
+            placeholder-text-color: {c['muted']};
             selection-color: {c['accent_text']}; }}
-        QKeySequenceEdit QLineEdit {{ border: 0; padding: 0; background: transparent; }}
+        QKeySequenceEdit {{ padding: 0; border: 0; background: transparent; }}
+        QComboBox QLineEdit {{ padding: 0; border: 0; background: transparent; }}
+        QComboBox::drop-down {{ border: 0; width: 30px; }}
+        QComboBox::down-arrow, QSpinBox::down-arrow {{ image: url("{icons}/chevron-down.svg"); width: 15px; height: 15px; }}
+        QSpinBox::up-arrow {{ image: url("{icons}/chevron-up.svg"); width: 15px; height: 15px; }}
+        QSpinBox::up-button, QSpinBox::down-button {{ border: 0; width: 30px; }}
+        QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {c['selection']}; }}
         QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QKeySequenceEdit:focus,
-        QPlainTextEdit:focus {{ border-color: {c['accent']}; }}
+        QPlainTextEdit:focus {{ border-color: {c['accent']}; background: {c['key']}; }}
         QComboBox QAbstractItemView {{ color: {c['text']}; background: {c['surface']};
             selection-background-color: {c['selection']}; selection-color: {c['text']};
             border: 1px solid {c['border']}; padding: 4px; }}
-        QCheckBox {{ spacing: 8px; padding: 4px 0; }}
+        QCheckBox {{ spacing: 9px; padding: 3px 0; border: 1px solid transparent; }}
+        QCheckBox:focus {{ border-color: {c['accent']}; border-radius: 5px; }}
+        QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid {c['muted']};
+            border-radius: 5px; background: {c['surface_alt']}; }}
+        QCheckBox::indicator:hover {{ border-color: {c['accent']}; background: {c['selection']}; }}
+        QCheckBox::indicator:checked {{ image: url("{icons}/check.svg");
+            background: {_PALETTES['light']['accent']}; border-color: {c['accent']}; }}
         QPushButton, QToolButton {{ color: {c['text']}; background: {c['surface_alt']};
-            border: 1px solid {c['border']}; border-radius: 6px; padding: 7px 12px; }}
+            border: 1px solid {c['border']}; border-radius: 8px; padding: 7px 14px; }}
         QPushButton:hover, QToolButton:hover {{ background: {c['hover']}; }}
         QPushButton:focus, QToolButton:focus {{ border-color: {c['accent']}; }}
         QPushButton:pressed, QToolButton:pressed {{ background: {c['selection']}; }}
@@ -137,13 +160,17 @@ def dialog_styles(mode: str = "system") -> str:
             border-color: {c['accent']}; font-weight: 600; }}
         #settingsBtnPrimary:hover {{ background: {c['accent_hover']}; }}
         #settingsBtnPrimary:pressed {{ background: {c['accent_pressed']}; }}
+        #settingsBtnPrimary:focus {{ border-color: {c['text']}; }}
+        #settingsAdvanced {{ background: transparent; border: 1px solid transparent;
+            font-weight: 600; color: {c['accent']}; padding: 6px 2px; }}
+        #settingsAdvanced:hover {{ background: {c['hover']}; }}
+        #settingsAdvanced:focus {{ border-color: {c['accent']}; }}
         #btnWinControl {{ background: transparent; border: 1px solid transparent; padding: 0; }}
         #btnWinControl:hover {{ background: {c['hover']}; }}
         #helpSection {{ background: {c['surface_alt']}; border: 0; border-radius: 8px; }}
-        #helpIcon {{ color: {c['accent_text']}; background: {c['accent']}; border-radius: 8px; }}
+        #helpIcon {{ background: {c['selection']}; border-radius: 8px; }}
         #helpSectionTitle, #helpTerm {{ color: {c['text']}; font-weight: 600; }}
         #helpDesc {{ color: {c['text']}; }}
-        #helpEmoji {{ color: {c['accent']}; }}
         #helpSep {{ background: {c['border']}; max-height: 1px; border: 0; }}
         QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}
         QScrollBar::handle:vertical {{ background: {c['border']}; border-radius: 3px; min-height: 24px; }}

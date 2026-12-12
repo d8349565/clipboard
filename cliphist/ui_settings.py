@@ -3,7 +3,7 @@
 import os
 from typing import Callable
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QSize, Qt
 from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -27,7 +27,8 @@ from PySide6.QtWidgets import (
 )
 
 from .settings import AppSettings, MAX_ITEMS_LIMIT, default_db_path
-from .themes import THEME_NAMES, dialog_styles
+from .themes import THEME_NAMES, dialog_styles, theme_colors
+from .ui_icons import control_icon, type_icon
 
 
 ApplySettings = Callable[[str, str, int, bool, bool, bool, int, int, str, str], tuple[bool, str | None]]
@@ -68,6 +69,7 @@ class SettingsDialog(QDialog):
         )
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setProperty("frameless", True)
         self.setModal(True)
 
         card = QFrame(self)
@@ -75,19 +77,25 @@ class SettingsDialog(QDialog):
         shadow = QGraphicsDropShadowEffect(card)
         shadow.setBlurRadius(22)
         shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 90))
+        shadow.setColor(QColor(20, 37, 63, 66))
         card.setGraphicsEffect(shadow)
 
         # -- title bar --
         title_bar = QHBoxLayout()
+        title_bar.setSpacing(10)
+        self._header_icon = QLabel(card)
+        self._header_icon.setObjectName("helpIcon")
+        self._header_icon.setFixedSize(34, 34)
+        self._header_icon.setAlignment(Qt.AlignCenter)
+        title_bar.addWidget(self._header_icon)
         title_label = QLabel("设置", card)
         title_label.setObjectName("settingsTitle")
         title_bar.addWidget(title_label)
         title_bar.addStretch(1)
 
-        btn_close = QToolButton(card)
+        self._close = btn_close = QToolButton(card)
         btn_close.setObjectName("btnWinControl")
-        btn_close.setText("×")
+        btn_close.setAccessibleName("关闭设置")
         btn_close.setToolTip("关闭")
         btn_close.setFixedSize(36, 36)
         btn_close.clicked.connect(self.reject)
@@ -109,8 +117,8 @@ class SettingsDialog(QDialog):
                 edit.setClearButtonEnabled(True)
         self._max_items = QSpinBox(card)
         self._persist = QCheckBox("启用 SQLite 持久化历史", card)
-        self._auto_paste = QCheckBox("回车 / 双击时，直接粘贴到原窗口", card)
-        self._autostart = QCheckBox("开机时随 Windows 启动 ClipHist", card)
+        self._auto_paste = QCheckBox("回车或双击时，直接粘贴到原窗口", card)
+        self._autostart = QCheckBox("开机时自动启动 ClipHist", card)
         self._panel_width = QSpinBox(card)
         self._panel_height = QSpinBox(card)
         self._hotkey_show.setKeySequence(_stored_key_sequence(settings.hotkey_show_panel))
@@ -137,7 +145,7 @@ class SettingsDialog(QDialog):
         self._db_path.setToolTip("留空则使用默认位置：" + default_db_path())
         btn_browse = QToolButton(card)
         btn_browse.setObjectName("settingsBtn")
-        btn_browse.setText("...")
+        btn_browse.setText("选择")
         btn_browse.setToolTip("选择数据库文件位置")
         btn_browse.setFixedHeight(30)
         btn_browse.clicked.connect(self._browse_db_path)
@@ -167,18 +175,6 @@ class SettingsDialog(QDialog):
         self._db_summary.setWordWrap(True)
         self._db_path.textChanged.connect(self._refresh_db_summary)
 
-        form = QFormLayout()
-        form.setSpacing(12)
-        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        form.addRow("界面主题", self._theme)
-        form.addRow("打开面板热键：", self._hotkey_show)
-        form.addRow("暂停热键：", self._hotkey_pause)
-        form.addRow("直接粘贴：", self._auto_paste)
-        form.addRow("开机自启：", self._autostart)
-        form.addRow("面板宽度：", self._panel_width)
-        form.addRow("面板高度：", self._panel_height)
-
         self._advanced = QWidget(card)
         advanced_form = QFormLayout(self._advanced)
         advanced_form.setContentsMargins(0, 8, 0, 0)
@@ -192,18 +188,13 @@ class SettingsDialog(QDialog):
         self._advanced.hide()
 
         self._btn_advanced = QToolButton(card)
-        self._btn_advanced.setText("数据与高级设置  ›")
+        self._btn_advanced.setObjectName("settingsAdvanced")
+        self._btn_advanced.setText("数据与高级设置")
+        self._btn_advanced.setIconSize(QSize(16, 16))
+        self._btn_advanced.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self._btn_advanced.setCheckable(True)
         self._btn_advanced.setAccessibleName("展开数据与高级设置")
         self._btn_advanced.toggled.connect(self._toggle_advanced)
-
-        hint = QLabel(
-            "主题可即时预览；跟随系统会自动切换浅色与深色。\n"
-            "Ctrl+Enter 始终仅复制。热键支持 Ctrl/Alt/Shift/Win 与字母、数字、方向键或功能键组合。",
-            card,
-        )
-        hint.setWordWrap(True)
-        hint.setObjectName("settingsHint")
 
         # -- buttons --
         btn_reset = QPushButton("恢复默认", card)
@@ -224,8 +215,8 @@ class SettingsDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.addWidget(btn_reset)
         btn_row.addStretch(1)
-        btn_row.addWidget(btn_ok)
         btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_ok)
 
         scroll = QScrollArea(card)
         scroll.setWidgetResizable(True)
@@ -234,10 +225,51 @@ class SettingsDialog(QDialog):
         content = QWidget(scroll)
         content.setObjectName("settingsContent")
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 8, 10, 8)
-        content_layout.setSpacing(14)
-        content_layout.addLayout(form)
+        content_layout.setContentsMargins(0, 2, 6, 4)
+        content_layout.setSpacing(10)
+        self._section_icons = []
+
+        def section(title: str, icon: str) -> None:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            glyph = QLabel(content)
+            self._section_icons.append((glyph, icon))
+            row.addWidget(glyph)
+            label = QLabel(title, content)
+            label.setObjectName("settingsSection")
+            row.addWidget(label)
+            line = QFrame(content)
+            line.setObjectName("settingsRule")
+            line.setFixedHeight(1)
+            row.addWidget(line, 1)
+            content_layout.addLayout(row)
+
+        def fields(*pairs) -> None:
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            for text, field in pairs:
+                label = QLabel(text, content)
+                label.setBuddy(field)
+                field.setAccessibleName(text)
+                field.setMinimumHeight(36)
+                row.addWidget(label)
+                row.addWidget(field, 1)
+            content_layout.addLayout(row)
+
+        section("界面与窗口", "dims")
+        fields(("界面主题", self._theme))
+        fields(("面板宽度", self._panel_width), ("面板高度", self._panel_height))
+        content_layout.addSpacing(4)
+        section("快捷键", "keyboard")
+        fields(("打开面板", self._hotkey_show), ("暂停记录", self._hotkey_pause))
+        hint = QLabel("点击输入框后按下新的组合键。Ctrl + Enter 始终只复制。", content)
+        hint.setObjectName("settingsHint")
+        hint.setWordWrap(True)
         content_layout.addWidget(hint)
+        content_layout.addSpacing(4)
+        section("使用偏好", "settings")
+        content_layout.addWidget(self._auto_paste)
+        content_layout.addWidget(self._autostart)
         content_layout.addWidget(self._btn_advanced, 0, Qt.AlignLeft)
         content_layout.addWidget(self._advanced)
         content_layout.addStretch(1)
@@ -248,6 +280,10 @@ class SettingsDialog(QDialog):
         body.setSpacing(14)
         body.addLayout(title_bar)
         body.addWidget(scroll, 1)
+        rule = QFrame(card)
+        rule.setObjectName("settingsRule")
+        rule.setFixedHeight(1)
+        body.addWidget(rule)
         body.addLayout(btn_row)
 
         root = QVBoxLayout(self)
@@ -261,7 +297,14 @@ class SettingsDialog(QDialog):
         self._apply_styles()
 
     def _apply_styles(self) -> None:
-        self.setStyleSheet(dialog_styles(self._theme.currentData()))
+        mode = self._theme.currentData()
+        self.setStyleSheet(dialog_styles(mode))
+        colors = theme_colors(mode)
+        self._header_icon.setPixmap(type_icon("settings", colors["accent"], 21, self.devicePixelRatioF()))
+        self._close.setIcon(control_icon("close", colors["muted"]))
+        for label, kind in self._section_icons:
+            label.setPixmap(type_icon(kind, colors["icon"], 17, self.devicePixelRatioF()))
+        self._btn_advanced.setIcon(control_icon("database", colors["accent"]))
 
     def _on_theme_changed(self, _index: int) -> None:
         self._apply_styles()
@@ -270,7 +313,7 @@ class SettingsDialog(QDialog):
 
     def _toggle_advanced(self, expanded: bool) -> None:
         self._advanced.setVisible(expanded)
-        self._btn_advanced.setText("数据与高级设置  ⌄" if expanded else "数据与高级设置  ›")
+        self._btn_advanced.setText("收起高级设置" if expanded else "数据与高级设置")
         self._btn_advanced.setAccessibleName("收起数据与高级设置" if expanded else "展开数据与高级设置")
         if expanded:
             self._refresh_db_summary()

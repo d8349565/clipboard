@@ -18,13 +18,15 @@ from PySide6.QtCore import (
     QPoint,
     QRect,
     QRunnable,
+    QSignalBlocker,
+    QSize,
     QThreadPool,
     QTimer,
     QUrl,
     Qt,
     Signal,
 )
-from PySide6.QtGui import QFont, QColor, QCursor, QDrag, QGuiApplication, QImage, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QFont, QColor, QCursor, QDrag, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractButton,
@@ -58,7 +60,9 @@ from . import __version__
 from .favorites import item_fingerprint
 from .image_drag import DragImage, ImageDragStore
 from .models import ClipboardItem
-from .ui_icons import type_icon
+from .prompts import Prompt, PromptStore, UNCATEGORIZED
+from .ui_icons import app_logo, control_icon, type_icon
+from .ui_prompts import CategoryBar, PromptDialog
 from .themes import dialog_styles, theme_colors
 from .text_util import (
     _RE_RTF_CTRL,
@@ -73,6 +77,10 @@ ROLE_FAV_ID = int(Qt.UserRole + 1)
 ROLE_IS_FAVORITE = int(Qt.UserRole + 2)
 ROLE_TITLE = int(Qt.UserRole + 3)
 ROLE_SUBTITLE = int(Qt.UserRole + 4)
+ROLE_PROMPT = int(Qt.UserRole + 5)
+
+HISTORY, FAVORITES, PROMPTS = range(3)
+TAB_NAMES = ("最近记录", "收藏", "提示词")
 
 MIME_FAV_REORDER = "application/x-cliphist-fav-reorder"
 
@@ -95,16 +103,25 @@ def _get_win_user32():
 
 _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
     (
-        "🚀", "快速上手",
+        "clipboard", "快速上手",
         [
             ("启动", "程序启动后最小化至系统托盘，不占用任务栏。"),
             ("打开面板", "按 Alt+C（默认）或单击托盘图标，面板会在鼠标附近弹出。"),
-            ("使用记录", "双击列表项或选中后按 Enter，即可将内容重新写入剪切板并自动关闭面板。"),
-            ("关闭面板", "按 Esc 或点击右上角 ✕，面板隐藏到后台，程序继续监听剪切板。"),
+            ("使用记录", "双击或按 Enter 复制。开启直接粘贴后，内容会粘贴到原窗口。"),
+            ("关闭面板", "按 Esc 或点击右上角的关闭按钮，程序会在后台继续记录。"),
         ],
     ),
     (
-        "📋", "剪切板记录",
+        "prompt", "提示词",
+        [
+            ("新建", "按 Ctrl+3 打开提示词页，点击「新建提示词」。也可以选中历史或收藏里的文字，点击「存为提示词」。"),
+            ("分类", "编辑时选择分类，或输入新名称。选中分类后可在「管理分类」中改名或删除，提示词会保留。"),
+            ("查找与使用", "可搜标题、正文或分类。点击图钉置顶，双击只取正文。"),
+            ("编辑", "按 Ctrl+N 新建，F2 编辑，Ctrl+Enter 保存。清空历史不影响提示词。"),
+        ],
+    ),
+    (
+        "history", "剪贴板记录",
         [
             ("自动捕获", "复制任意内容（文字、图片、文件、HTML、RTF）后，ClipHist 自动保存至历史顶部。"),
             ("支持类型", "文本 · 链接 · 图片（位图）· 文件路径 · HTML 富文本 · RTF 富文本。"),
@@ -114,32 +131,33 @@ _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
         ],
     ),
     (
-        "🔍", "搜索与筛选",
+        "search", "搜索与筛选",
         [
             ("关键词搜索", "在顶部搜索框输入文字，列表实时筛选匹配内容（支持文件路径搜索）。"),
             ("聚焦搜索框", "按 Ctrl+F 快速聚焦搜索框并全选已有文字。"),
-            ("类型筛选", "点击最近记录旁的「全部类型」，筛选文本、图片、文件、链接或富文本。"),
+            ("类型筛选", "点击搜索框旁的「全部类型」，筛选文本、图片、文件、链接或富文本。"),
             ("组合筛选", "类别标签与关键词可同时生效，例如在「图片」类中搜索特定内容。"),
         ],
     ),
     (
-        "⌨️", "快捷键一览",
+        "keyboard", "快捷键一览",
         [
             ("Alt+C", "打开 / 隐藏主面板（可在设置中自定义）。"),
             ("Alt+P", "切换暂停 / 继续监听（可在设置中自定义）。"),
             ("Enter / 双击", "复制记录；启用直接粘贴后会自动粘贴到原窗口。"),
             ("Ctrl+Enter", "始终只复制，不触发直接粘贴。"),
-            ("Delete", "删除选中的历史记录；收藏标签页中批量移出所选收藏。"),
+            ("Delete", "删除所选历史或提示词，在收藏页移出所选收藏。"),
             ("Esc", "隐藏面板。"),
             ("Ctrl+F", "聚焦搜索框。"),
-            ("Alt+F", "收藏 / 取消收藏当前选中的记录。"),
-            ("Tab / Shift+Tab", "在最近记录与收藏之间切换；Ctrl+Tab 也可切换，F6 / Shift+F6 移动控件焦点。"),
+            ("Alt+F", "切换收藏状态。在提示词页切换置顶状态。"),
+            ("Ctrl+1 / 2 / 3", "分别打开最近记录、收藏、提示词。"),
+            ("Tab / Shift+Tab", "前后切换标签页。也可用 Ctrl+Tab，F6 或 Shift+F6 移动控件焦点。"),
             ("空格", "列表获得焦点时，打开 / 关闭选中内容的小窗预览。"),
             ("Ctrl+悬停", "按住 Ctrl 悬停在记录上临时预览，松开即关闭。"),
         ],
     ),
     (
-        "★", "收藏功能",
+        "star", "收藏功能",
         [
             ("添加收藏", "在「最近记录」列表点击记录右侧星标；也可选中后按 Alt+F 或使用右键菜单。"),
             ("查看收藏", "点击「收藏」标签页，收藏内容持久保存，不受历史上限影响。"),
@@ -149,7 +167,7 @@ _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
         ],
     ),
     (
-        "👁", "预览功能",
+        "eye", "预览功能",
         [
             ("内容预览", "点击「预览」或列表中按空格打开小窗，不占用列表空间；可点击小窗右上角关闭。"),
             ("临时预览", "Ctrl+悬停打开临时小窗，松开 Ctrl 或移开鼠标即关闭；普通悬停不弹出。"),
@@ -158,7 +176,7 @@ _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
         ],
     ),
     (
-        "⚙️", "设置说明",
+        "settings", "设置说明",
         [
             ("打开设置", "点击工具栏右侧齿轮按钮，或托盘右键菜单「设置」。"),
             ("自定义热键", "支持 Ctrl / Alt / Shift / Win 与字母、数字、方向键、F1–F24 的组合。"),
@@ -169,12 +187,12 @@ _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
         ],
     ),
     (
-        "💡", "实用技巧",
+        "dims", "实用技巧",
         [
             ("拖拽使用", "文本可拖到编辑器；图片可像 PNG 文件一样复制到文件夹或网页上传区，首次拖拽会短暂准备。"),
             ("移动窗口", "拖动面板顶部标题栏可移动窗口；右下角拖动手柄可调整大小。"),
             ("分页浏览", "历史记录过多时，列表底部显示分页控件，可快速跳转到上一页 / 下一页。"),
-            ("清空历史", "在更多菜单中选择「清空历史」；收藏内容不受影响。"),
+            ("清空历史", "在更多菜单中选择「清空历史」。收藏和提示词不受影响。"),
             ("数据位置", "配置文件和数据库位于 %APPDATA%\\ClipHist，可手动备份或迁移。"),
         ],
     ),
@@ -187,6 +205,8 @@ class HelpDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("使用指南")
+        self.setProperty("frameless", True)
+        self._colors = theme_colors(getattr(parent, "_theme_mode", "system"))
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setModal(True)
@@ -197,14 +217,15 @@ class HelpDialog(QDialog):
         shadow = QGraphicsDropShadowEffect(card)
         shadow.setBlurRadius(28)
         shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 100))
+        shadow.setColor(QColor(20, 37, 63, 66))
         card.setGraphicsEffect(shadow)
 
         # ── Title bar ──
         title_bar = QHBoxLayout()
         title_bar.setSpacing(8)
 
-        icon_lbl = QLabel("?", card)
+        icon_lbl = QLabel(card)
+        icon_lbl.setPixmap(type_icon("help", self._colors["accent"], 20, self.devicePixelRatioF()))
         icon_lbl.setObjectName("helpIcon")
         icon_lbl.setFixedSize(32, 32)
         icon_lbl.setAlignment(Qt.AlignCenter)
@@ -221,7 +242,8 @@ class HelpDialog(QDialog):
 
         btn_close = QToolButton(card)
         btn_close.setObjectName("btnWinControl")
-        btn_close.setText("✕")
+        btn_close.setIcon(control_icon("close", self._colors["muted"]))
+        btn_close.setAccessibleName("关闭使用指南")
         btn_close.setFixedSize(28, 28)
         btn_close.clicked.connect(self.accept)
         title_bar.addWidget(btn_close)
@@ -244,8 +266,8 @@ class HelpDialog(QDialog):
         content_layout.setContentsMargins(4, 4, 8, 4)
         content_layout.setSpacing(10)
 
-        for emoji, section_title, items in _HELP_SECTIONS:
-            content_layout.addWidget(self._build_section(content, emoji, section_title, items))
+        for icon, section_title, items in _HELP_SECTIONS:
+            content_layout.addWidget(self._build_section(content, icon, section_title, items))
 
         content_layout.addStretch(1)
         content.setLayout(content_layout)
@@ -274,7 +296,7 @@ class HelpDialog(QDialog):
         self.resize(560, 640)
         self._apply_styles()
 
-    def _build_section(self, parent: QWidget, emoji: str, title: str, items: list[tuple[str, str]]) -> QFrame:
+    def _build_section(self, parent: QWidget, icon: str, title: str, items: list[tuple[str, str]]) -> QFrame:
         frame = QFrame(parent)
         frame.setObjectName("helpSection")
         layout = QVBoxLayout(frame)
@@ -283,12 +305,11 @@ class HelpDialog(QDialog):
 
         header = QHBoxLayout()
         header.setSpacing(7)
-        emoji_lbl = QLabel(emoji, frame)
-        emoji_lbl.setObjectName("helpEmoji")
-        emoji_lbl.setFixedWidth(22)
+        icon_lbl = QLabel(frame)
+        icon_lbl.setPixmap(type_icon(icon, self._colors["accent"], 18, self.devicePixelRatioF()))
         title_lbl = QLabel(title, frame)
         title_lbl.setObjectName("helpSectionTitle")
-        header.addWidget(emoji_lbl)
+        header.addWidget(icon_lbl)
         header.addWidget(title_lbl)
         header.addStretch(1)
         layout.addLayout(header)
@@ -299,7 +320,7 @@ class HelpDialog(QDialog):
             row.setContentsMargins(4, 0, 0, 0)
             term_lbl = QLabel(term, frame)
             term_lbl.setObjectName("helpTerm")
-            term_lbl.setFixedWidth(86)
+            term_lbl.setFixedWidth(112)
             term_lbl.setAlignment(Qt.AlignRight | Qt.AlignTop)
             term_lbl.setWordWrap(False)
             desc_lbl = QLabel(desc, frame)
@@ -1046,55 +1067,86 @@ class _ClipItemDelegate(QStyledItemDelegate):
         colors = self._colors
         selected = bool(option.state & QStyle.State_Selected)
         hovered = bool(option.state & QStyle.State_MouseOver)
-        painter.fillRect(rect, QColor(colors["selection"] if selected else colors["hover"] if hovered else colors["surface"]))
+        focused = bool(option.state & QStyle.State_HasFocus)
+        prompt: Prompt | None = index.data(ROLE_PROMPT)
+        dpr = self.parent().devicePixelRatioF() if self.parent() is not None else 1.0
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        if selected or hovered or focused:
+            if focused or selected:
+                painter.setPen(QPen(QColor(colors["accent" if focused else "outline"]), 1.5 if focused else 1))
+            painter.setBrush(QColor(colors["selection" if selected else "hover"]))
+            painter.drawRoundedRect(rect.adjusted(1, 2, -2, -3), 10, 10)
+            painter.setPen(Qt.NoPen)
         if selected:
-            painter.fillRect(QRect(rect.left(), rect.top() + 4, 3, rect.height() - 8), QColor(colors["accent"]))
-        if option.state & QStyle.State_HasFocus:
-            painter.setPen(QColor(colors["accent"]))
-            painter.drawRect(rect.adjusted(1, 1, -2, -2))
+            painter.setBrush(QColor(colors["accent"]))
+            painter.drawRoundedRect(QRect(rect.left() + 2, rect.center().y() - 12, 3, 26), 1.5, 1.5)
 
-        badge_rect = QRect(rect.left() + 12, rect.top() + (rect.height() - 38) // 2, 40, 38)
-        thumb = self._image_thumb(it, 40) if it.item_type == "image" else None
+        tile = QRect(rect.left() + 14, rect.center().y() - 17, 36, 36)
+        thumb = self._image_thumb(it, 36) if it.item_type == "image" else None
         if thumb is not None:
             clip = QPainterPath()
-            clip.addRoundedRect(badge_rect, 6, 6)
+            clip.addRoundedRect(tile, 8, 8)
             painter.setClipPath(clip)
             tw, th = thumb.width() / thumb.devicePixelRatio(), thumb.height() / thumb.devicePixelRatio()
-            painter.drawPixmap(QPoint(int(badge_rect.center().x() - tw / 2), int(badge_rect.center().y() - th / 2)), thumb)
+            painter.drawPixmap(QPoint(int(tile.center().x() - tw / 2), int(tile.center().y() - th / 2)), thumb)
             painter.setClipping(False)
         else:
-            self._paint_type_icon(painter, badge_rect, it.display_type)
+            kind = it.display_type
+            if prompt:
+                kind = {"写作": "write", "编程": "code", "办公": "work", "翻译": "translate", "绘图": "palette"}.get(
+                    prompt.category, "prompt"
+                )
+            painter.setBrush(QColor(colors["key" if selected else "tile"]))
+            painter.drawRoundedRect(tile, 9, 9)
+            icon = type_icon(kind, colors["accent" if selected else "icon"], 20, dpr)
+            painter.drawPixmap(tile.topLeft() + QPoint(8, 8), icon)
 
-        created = it.created_at.astimezone()
-        now = datetime.now().astimezone()
-        timestamp = created.strftime("%H:%M" if created.date() == now.date() else "%m-%d")
-        time_width = 54
-        x0 = badge_rect.right() + 12
-        width = max(0, rect.right() - 46 - time_width - 12 - x0)
+        left = tile.right() + 13
+        right = rect.right() - 46
+        width = max(0, right - left)
+        mid = rect.center().y()
+        font = QFont(option.font)
+        font.setPixelSize(12)
+        painter.setFont(font)
+        painter.setPen(QColor(colors["muted"]))
+        if prompt:
+            category = painter.fontMetrics().elidedText(prompt.category, Qt.ElideRight, min(108, width // 3))
+            meta_width = painter.fontMetrics().horizontalAdvance(category) + 14
+            tag = QRect(right - meta_width, mid - 10, meta_width, 22)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(colors["key" if selected else "surface_alt"]))
+            painter.drawRoundedRect(tag, 5, 5)
+            painter.setPen(QColor(colors["accent" if selected else "muted"]))
+            painter.drawText(tag, Qt.AlignCenter, category)
+        else:
+            created = it.created_at.astimezone()
+            stamp = created.strftime("%H:%M" if created.date() == datetime.now().date() else "%m-%d")
+            meta_width = 42
+            painter.drawText(QRect(right - meta_width, mid - 10, meta_width, 22), Qt.AlignRight | Qt.AlignVCenter, stamp)
+        available = max(0, width - meta_width - 12)
         title = str(index.data(ROLE_TITLE) or self._cached_preview(it, 150))
-        font = option.font
-        font.setPixelSize(14)
-        font.setWeight(QFont.Weight.Medium)
+        font.setPixelSize(15 if prompt else 14)
+        font.setWeight(QFont.Weight.DemiBold if prompt else QFont.Weight.Medium)
         painter.setFont(font)
         painter.setPen(QColor(colors["text"]))
-        metrics = painter.fontMetrics()
-        painter.drawText(QRect(x0, rect.top() + 12, width, 22), Qt.AlignLeft | Qt.AlignVCenter, metrics.elidedText(title, Qt.ElideRight, width))
-        font.setPixelSize(12)
+        flags = Qt.AlignLeft | Qt.AlignVCenter
+        painter.drawText(QRect(left, mid - 22, available, 22), flags, painter.fontMetrics().elidedText(title, Qt.ElideRight, available))
+        font.setPixelSize(13 if prompt else 12)
         font.setWeight(QFont.Weight.Normal)
         painter.setFont(font)
         painter.setPen(QColor(colors["muted"]))
         subtitle = str(index.data(ROLE_SUBTITLE) or self._cached_secondary(it))
-        painter.drawText(QRect(x0, rect.top() + 39, width, 18), Qt.AlignLeft | Qt.AlignVCenter, painter.fontMetrics().elidedText(subtitle, Qt.ElideRight, width))
-        painter.drawText(QRect(rect.right() - 46 - time_width, rect.top(), time_width, rect.height()), Qt.AlignRight | Qt.AlignVCenter, timestamp)
-        favorite = bool(index.data(ROLE_IS_FAVORITE))
-        dpr = self.parent().devicePixelRatioF() if self.parent() is not None else 1.0
-        star = type_icon("star", colors["accent"] if favorite else colors["muted"], 20, dpr, favorite)
-        painter.drawPixmap(QPoint(rect.right() - 33, rect.top() + (rect.height() - 20) // 2), star)
+        painter.drawText(QRect(left, mid + 3, available, 19), flags, painter.fontMetrics().elidedText(subtitle, Qt.ElideRight, available))
+
+        marked = prompt.pinned if prompt else bool(index.data(ROLE_IS_FAVORITE))
+        ink = ("accent" if prompt else "star") if marked else "muted"
+        mark = type_icon("pin" if prompt else "star", colors[ink], 18, dpr, marked)
+        painter.drawPixmap(QPoint(rect.right() - 31, mid - 8), mark)
         painter.restore()
 
     def sizeHint(self, option, index):  # type: ignore[override]
-        base = super().sizeHint(option, index)
-        return base.expandedTo(base.__class__(base.width(), 72))
+        return QSize(80, 64 if index.data(ROLE_PROMPT) else 68)
 
     def _image_thumb(self, it: ClipboardItem, size: int) -> QPixmap | None:
         if self._request_thumbnail is None:
@@ -1113,12 +1165,6 @@ class _ClipItemDelegate(QStyledItemDelegate):
         # Paint must stay allocation and decode free.  The panel callback only
         # enqueues work and returns a cached pixmap when one is already ready.
         return self._request_thumbnail(it, size, dpr)
-
-    def _paint_type_icon(self, painter: QPainter, rect: QRect, display_type: str) -> None:
-        dpr = self.parent().devicePixelRatioF() if self.parent() is not None else 1.0
-        pixmap = type_icon(display_type, self._colors["muted"], 24, dpr)
-        painter.drawPixmap(QPoint(rect.center().x() - 12, rect.center().y() - 12), pixmap)
-
 
 class ClipPanel(QWidget):
     _PAGE_SIZE = 100
@@ -1139,6 +1185,7 @@ class ClipPanel(QWidget):
         on_toggle_pause: Callable[[], None] | None = None,
         on_resize: Callable[[int, int], None] | None = None,
         blob_load_failed: Callable[[ClipboardItem], bool] | None = None,
+        prompt_store: PromptStore | None = None,
     ) -> None:
         super().__init__()
         self._on_toggle_pause = on_toggle_pause
@@ -1164,12 +1211,12 @@ class ClipPanel(QWidget):
         self._filtered_items: list[ClipboardItem] = []
         self._favorites: list[tuple[str, ClipboardItem]] = []
         self._fav_filtered: list[tuple[str, ClipboardItem]] = []
+        self._prompts = prompt_store if prompt_store is not None else PromptStore()
+        self._prompt_filtered: list[Prompt] = []
         self._live_keys: set[tuple] = set()
         self._row_text_cache: dict[tuple, tuple[str, str]] = {}
-        self._tab_dirty: list[bool] = [True, True]
         self._search_cache: dict[tuple, str] = {}
-        self._all_page = 0
-        self._fav_page = 0
+        self._pages = [0, 0, 0]
         self._paused = False
         self._drag_pos: QPoint | None = None
         self._preview_open = False
@@ -1209,7 +1256,18 @@ class ClipPanel(QWidget):
         self._search = QLineEdit(card)
         self._search.setPlaceholderText("搜索复制过的内容…")
         self._search.setAccessibleName("搜索剪贴板历史")
-        self._search.setMinimumHeight(44)
+        self._search.setMinimumHeight(42)
+        self._search.setMinimumWidth(80)
+        self._search_icon = QLabel(self._search)
+        self._search_icon.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._search_icon.setFixedSize(20, 20)
+        self._search_icon.move(12, 11)
+        self._search.setTextMargins(26, 0, 0, 0)
+        self._search_key = QLabel("Ctrl  F", self._search)
+        self._search_key.setObjectName("searchKey")
+        self._search_key.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._search_key.setAlignment(Qt.AlignCenter)
+        self._search_key.setFixedSize(50, 23)
         self._search.setToolTip("输入关键词搜索；Ctrl+F 聚焦搜索")
         self._search.installEventFilter(self)
         self._search.setClearButtonEnabled(True)
@@ -1219,17 +1277,28 @@ class ClipPanel(QWidget):
         self._filter_timer.setInterval(40)  # Coalesce typing without a noticeable search delay.
         self._filter_timer.timeout.connect(self._apply_filter)
         self._search.textChanged.connect(lambda: self._filter_timer.start())
+        self._search.textChanged.connect(self._sync_search_key)
 
-        # Tabs and type filter share one row to leave more room for records.
+        # Each tab shares search and activation. Only the prompt tab shows categories.
         self._tabs = QTabWidget(card)
         self._tabs.setObjectName("tabs")
         self._tabs.setMinimumHeight(64)
         self._navigation = QTabBar(card)
         self._navigation.setObjectName("navigation")
         self._navigation.setExpanding(False)
+        self._navigation.setFocusPolicy(Qt.TabFocus)
         self._navigation.setDrawBase(False)
-        self._navigation.addTab("最近记录 0")
-        self._navigation.addTab("收藏 0")
+        self._navigation.setIconSize(QSize(17, 17))
+        self._navigation.setAccessibleName("内容分组")
+        self._count_labels = []
+        for index, title in enumerate(TAB_NAMES):
+            self._navigation.addTab(title)
+            count = QLabel(self._navigation)
+            count.setObjectName("tabCount")
+            count.setAlignment(Qt.AlignCenter)
+            count.setAttribute(Qt.WA_TransparentForMouseEvents)
+            count.hide()
+            self._count_labels.append(count)
         self._navigation.currentChanged.connect(self._tabs.setCurrentIndex)
         self._tabs.currentChanged.connect(self._navigation.setCurrentIndex)
 
@@ -1237,7 +1306,9 @@ class ClipPanel(QWidget):
         self._btn_more_types.setObjectName("btnCategoryChip")
         self._btn_more_types.setText("全部类型")
         self._btn_more_types.setCheckable(True)
-        self._btn_more_types.setFixedHeight(34)
+        self._btn_more_types.setFixedHeight(42)
+        self._btn_more_types.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._btn_more_types.setIconSize(QSize(17, 17))
         self._btn_more_types.setToolTip("筛选记录类型")
         self._btn_more_types.setPopupMode(QToolButton.InstantPopup)
         type_menu = QMenu(self._btn_more_types)
@@ -1251,72 +1322,48 @@ class ClipPanel(QWidget):
             self._type_actions[key] = action
         self._btn_more_types.setMenu(type_menu)
 
-        self._list_all = _ClipListWidget(self._get_filtered_item, card, load_blobs=self._load_blobs, image_drag_store=self._image_drag_store)
-        self._list_all.setUniformItemSizes(True)
-        self._list_all.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self._delegate_all = _ClipItemDelegate(
-            self._list_all,
-            load_blobs=self._load_blobs,
-            request_thumbnail=self._request_thumbnail,
-        )
-        self._list_all.setItemDelegate(self._delegate_all)
-        self._list_all.setVerticalScrollMode(QListWidget.ScrollPerPixel)
-        self._list_all.verticalScrollBar().setSingleStep(18)
-        self._list_all.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._list_all.itemActivated.connect(lambda _: self._activate_current())
-        self._list_all.setMouseTracking(True)
-        self._list_all.currentItemChanged.connect(lambda *_: self._update_preview())
-        self._list_all.currentItemChanged.connect(lambda *_: self._sync_tooltips())
-        self._list_all.itemSelectionChanged.connect(self._sync_tooltips)
-        self._list_all.installEventFilter(self)
-        self._list_all.setContextMenuPolicy(Qt.CustomContextMenu)
-        self._list_all.customContextMenuRequested.connect(lambda pos: self._show_context_menu(self._list_all, pos))
-        self._list_all.viewport().installEventFilter(self)
+        self._btn_new_prompt = QPushButton("新建提示词", card)
+        self._btn_new_prompt.setObjectName("newPrompt")
+        self._btn_new_prompt.setFixedHeight(42)
+        self._btn_new_prompt.setToolTip("新建提示词  Ctrl+N")
+        self._btn_new_prompt.clicked.connect(lambda: self._open_prompt())
+        self._btn_new_prompt.setEnabled(not self._prompts.error)
+        self._categories = CategoryBar(self._prompts, card)
+        self._categories.changed.connect(self._on_prompt_category_changed)
+        self._categories.dialog_closed.connect(self._resume_after_dialog)
+        self._categories.manage.setEnabled(not self._prompts.error)
 
+        self._list_all = _ClipListWidget(self._get_filtered_item, card, load_blobs=self._load_blobs,
+                                         image_drag_store=self._image_drag_store)
         self._list_fav = _ClipListWidget(
-            self._get_fav_filtered_item,
-            card,
-            load_blobs=self._load_blobs,
+            self._get_fav_filtered_item, card, load_blobs=self._load_blobs,
             on_reorder=self._on_fav_reorder_drop if self._reorder_favorites is not None else None,
-            image_drag_store=self._image_drag_store,
-            can_reorder=self._can_reorder_favorites,
+            image_drag_store=self._image_drag_store, can_reorder=self._can_reorder_favorites,
         )
-        self._list_fav.setUniformItemSizes(True)
-        self._list_fav.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self._delegate_fav = _ClipItemDelegate(
-            self._list_fav,
-            load_blobs=self._load_blobs,
-            request_thumbnail=self._request_thumbnail,
+        self._list_prompts = _ClipListWidget(
+            lambda row: self._list_prompts.item(row).data(ROLE_ITEM) if self._list_prompts.item(row) else None,
+            card, image_drag_store=self._image_drag_store,
         )
-        self._list_fav.setItemDelegate(self._delegate_fav)
-        self._list_fav.setVerticalScrollMode(QListWidget.ScrollPerPixel)
-        self._list_fav.verticalScrollBar().setSingleStep(18)
-        self._list_fav.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._list_fav.itemActivated.connect(lambda _: self._activate_current())
-        self._list_fav.setMouseTracking(True)
-        self._list_fav.currentItemChanged.connect(lambda *_: self._update_preview())
-        self._list_fav.currentItemChanged.connect(lambda *_: self._sync_tooltips())
-        self._list_fav.itemSelectionChanged.connect(self._sync_tooltips)
+        self._lists = (self._list_all, self._list_fav, self._list_prompts)
+        for index, widget in enumerate(self._lists):
+            widget.setAccessibleName(TAB_NAMES[index])
+            widget.setUniformItemSizes(True)
+            widget.setSelectionMode(QAbstractItemView.SingleSelection if index == PROMPTS else QAbstractItemView.ExtendedSelection)
+            widget.setItemDelegate(_ClipItemDelegate(widget, request_thumbnail=self._request_thumbnail))
+            widget.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+            widget.verticalScrollBar().setSingleStep(18)
+            widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            widget.itemActivated.connect(lambda _: self._activate_current())
+            widget.setMouseTracking(True)
+            widget.currentItemChanged.connect(lambda *_: self._update_preview())
+            widget.currentItemChanged.connect(lambda *_: self._sync_tooltips())
+            widget.itemSelectionChanged.connect(self._sync_tooltips)
+            widget.installEventFilter(self)
+            widget.viewport().installEventFilter(self)
+            widget.setContextMenuPolicy(Qt.CustomContextMenu)
+            widget.customContextMenuRequested.connect(lambda pos, w=widget: self._show_context_menu(w, pos))
+            self._tabs.addTab(widget, TAB_NAMES[index])
         self._list_fav.file_copied_outside.connect(self._on_favorite_file_copied)
-        self._list_fav.installEventFilter(self)
-        self._list_fav.setContextMenuPolicy(Qt.CustomContextMenu)
-        self._list_fav.customContextMenuRequested.connect(lambda pos: self._show_context_menu(self._list_fav, pos))
-        self._list_fav.viewport().installEventFilter(self)
-
-        tab_all = QWidget(card)
-        tab_all_layout = QVBoxLayout(tab_all)
-        tab_all_layout.setContentsMargins(0, 0, 0, 0)
-        tab_all_layout.addWidget(self._list_all)
-        tab_all.setLayout(tab_all_layout)
-
-        tab_fav = QWidget(card)
-        tab_fav_layout = QVBoxLayout(tab_fav)
-        tab_fav_layout.setContentsMargins(0, 0, 0, 0)
-        tab_fav_layout.addWidget(self._list_fav)
-        tab_fav.setLayout(tab_fav_layout)
-
-        self._tabs.addTab(tab_all, "最近记录")
-        self._tabs.addTab(tab_fav, "收藏")
         self._tabs.tabBar().hide()
 
         pager = QHBoxLayout()
@@ -1325,7 +1372,7 @@ class ClipPanel(QWidget):
 
         self._btn_prev_page = QToolButton(card)
         self._btn_prev_page.setObjectName("btnIcon")
-        self._btn_prev_page.setIcon(self.style().standardIcon(QStyle.SP_ArrowBack))
+        self._btn_prev_page.setAccessibleName("上一页")
         self._btn_prev_page.setToolTip("上一页")
         self._btn_prev_page.setFixedSize(28, 28)
         self._btn_prev_page.clicked.connect(lambda: self._change_page(-1))
@@ -1337,7 +1384,7 @@ class ClipPanel(QWidget):
 
         self._btn_next_page = QToolButton(card)
         self._btn_next_page.setObjectName("btnIcon")
-        self._btn_next_page.setIcon(self.style().standardIcon(QStyle.SP_ArrowForward))
+        self._btn_next_page.setAccessibleName("下一页")
         self._btn_next_page.setToolTip("下一页")
         self._btn_next_page.setFixedSize(28, 28)
         self._btn_next_page.clicked.connect(lambda: self._change_page(1))
@@ -1349,6 +1396,7 @@ class ClipPanel(QWidget):
         self._preview_popup.setAttribute(Qt.WA_TranslucentBackground, False)
         self._preview_popup.hide()
         self._popup_title = QLabel("预览", self._preview_popup)
+        self._popup_title.setTextFormat(Qt.PlainText)
         self._popup_title.setObjectName("previewTitle")
         self._popup_meta = QLabel("", self._preview_popup)
         self._popup_meta.setObjectName("previewMeta")
@@ -1358,7 +1406,6 @@ class ClipPanel(QWidget):
         popup_header.addWidget(self._popup_meta)
         self._popup_close = QToolButton(self._preview_popup)
         self._popup_close.setObjectName("btnWinClose")
-        self._popup_close.setText("×")
         self._popup_close.setToolTip("关闭预览")
         self._popup_close.setAccessibleName("关闭预览")
         self._popup_close.setFocusPolicy(Qt.NoFocus)
@@ -1398,45 +1445,45 @@ class ClipPanel(QWidget):
         self._resize_save_timer.timeout.connect(self._emit_resized)
 
         title_bar = QHBoxLayout()
-        title_bar.setSpacing(8)
+        title_bar.setSpacing(6)
+        self._logo = QLabel(card)
+        self._logo.setObjectName("brand")
+        self._logo.setFixedSize(30, 30)
+        self._logo.setAlignment(Qt.AlignCenter)
+        title_bar.addWidget(self._logo)
         self._title = QLabel("ClipHist", card)
         self._title.setObjectName("title")
         title_bar.addWidget(self._title)
+        title_bar.addStretch(1)
+        self._status_dot = QLabel(card)
+        self._status_dot.setObjectName("statusDot")
+        self._status_dot.setFixedSize(7, 7)
+        title_bar.addWidget(self._status_dot)
         self._status = QLabel("", card)
         self._status.setObjectName("status")
         title_bar.addWidget(self._status)
         self._btn_pause = QToolButton(card)
-        self._btn_pause.setObjectName("btnText")
-        self._btn_pause.setFixedHeight(34)
         self._btn_pause.setVisible(on_toggle_pause is not None)
         self._btn_pause.clicked.connect(lambda: self._on_toggle_pause() if self._on_toggle_pause else None)
         title_bar.addWidget(self._btn_pause)
-        title_bar.addStretch(1)
+        sep = QFrame(card)
+        sep.setObjectName("headerRule")
+        sep.setFixedSize(1, 16)
+        title_bar.addWidget(sep)
         self._btn_settings = QToolButton(card)
-        self._btn_settings.setObjectName("btnText")
-        self._btn_settings.setText("设置")
-        self._btn_settings.setFixedHeight(34)
+        self._btn_settings.setAccessibleName("设置")
+        self._btn_settings.setToolTip("设置")
         self._btn_settings.clicked.connect(lambda: self._on_open_settings() if self._on_open_settings else None)
         title_bar.addWidget(self._btn_settings)
         self._btn_close = QToolButton(card)
         self._btn_close.setObjectName("btnWinClose")
-        self._btn_close.setText("×")
-        self._btn_close.setToolTip("隐藏面板（Esc）；后台继续记录")
+        self._btn_close.setToolTip("隐藏面板（Esc），后台继续记录")
         self._btn_close.setAccessibleName("隐藏面板")
-        self._btn_close.setFixedSize(34, 34)
         self._btn_close.clicked.connect(self.hide)
-        title_bar.addWidget(self._btn_close)
 
-        navigation_row = QHBoxLayout()
-        navigation_row.addWidget(self._navigation)
-        navigation_row.addStretch(1)
-        navigation_row.addWidget(self._btn_more_types)
         self._btn_more = QToolButton(card)
-        self._btn_more.setObjectName("btnText")
-        self._btn_more.setText("···")
         self._btn_more.setAccessibleName("更多操作")
         self._btn_more.setToolTip("更多操作")
-        self._btn_more.setFixedSize(34, 34)
         self._btn_more.setPopupMode(QToolButton.InstantPopup)
         self._more_menu = QMenu(self._btn_more)
         self._act_copy_only = self._more_menu.addAction("仅复制所选内容（Ctrl+Enter）")
@@ -1445,6 +1492,9 @@ class ClipPanel(QWidget):
         self._act_edit.triggered.connect(self._edit_current_text)
         self._act_favorite = self._more_menu.addAction("收藏所选记录（Alt+F）")
         self._act_favorite.triggered.connect(self._toggle_current_favorite)
+        self._act_prompt = self._more_menu.addAction("存为提示词…", self._prompt_action)
+        self._act_pin = self._more_menu.addAction("置顶提示词", self._pin_prompt)
+        self._act_delete_prompt = self._more_menu.addAction("删除提示词…", self._delete_prompt)
         self._more_menu.addSeparator()
         self._act_help = self._more_menu.addAction("使用指南")
         self._act_help.triggered.connect(self._show_help)
@@ -1452,7 +1502,19 @@ class ClipPanel(QWidget):
         self._act_clear.setVisible(self._on_clear is not None)
         self._act_clear.triggered.connect(lambda: self._on_clear() if self._on_clear else None)
         self._btn_more.setMenu(self._more_menu)
-        navigation_row.addWidget(self._btn_more)
+        title_bar.addWidget(self._btn_more)
+        title_bar.addWidget(self._btn_close)
+        for button in (self._btn_pause, self._btn_settings, self._btn_more, self._btn_close):
+            if button is not self._btn_close:
+                button.setObjectName("btnHeader")
+            button.setFixedSize(32, 32)
+            button.setIconSize(QSize(18, 18))
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(10)
+        search_row.addWidget(self._search, 1)
+        search_row.addWidget(self._btn_more_types)
+        search_row.addWidget(self._btn_new_prompt)
 
         # Multi-selection tools appear only when relevant.
         self._batch_bar = QWidget(card)
@@ -1478,46 +1540,78 @@ class ClipPanel(QWidget):
         self._btn_del_history.clicked.connect(self._delete_selected_history)
         toolbar.addWidget(self._btn_del_history)
         self._batch_bar.hide()
-        self._tabs.currentChanged.connect(lambda _: self._on_tab_changed())
+        self._tabs.currentChanged.connect(self._on_tab_changed)
 
-        self._empty_state = QLabel("", card)
+        self._empty = QWidget(card)
+        empty_layout = QVBoxLayout(self._empty)
+        empty_layout.setSpacing(6)
+        empty_layout.addStretch(1)
+        self._empty_icon = QLabel(self._empty)
+        self._empty_icon.setObjectName("emptyIcon")
+        self._empty_icon.setAlignment(Qt.AlignCenter)
+        self._empty_icon.setFixedSize(48, 48)
+        empty_layout.addWidget(self._empty_icon, 0, Qt.AlignHCenter)
+        self._empty_title = QLabel(self._empty)
+        self._empty_title.setObjectName("emptyTitle")
+        self._empty_title.setAlignment(Qt.AlignCenter)
+        empty_layout.addWidget(self._empty_title)
+        self._empty_state = QLabel("", self._empty)
         self._empty_state.setObjectName("emptyState")
         self._empty_state.setAlignment(Qt.AlignCenter)
         self._empty_state.setWordWrap(True)
-        self._empty_state.setMinimumHeight(68)
-        self._empty_state.hide()
+        empty_layout.addWidget(self._empty_state)
+        empty_layout.addStretch(1)
 
         footer = QHBoxLayout()
-        footer.setSpacing(8)
-        self._keyboard_hint = QLabel("Tab 切换  ·  ↑↓ 选择", card)
+        footer.setSpacing(6)
+        self._keyboard_hint = QLabel(card)
         self._keyboard_hint.setObjectName("keyboardHint")
-        for widget in (self._list_all, self._list_fav):
-            widget.drag_status.connect(lambda message: self._keyboard_hint.setText(message or "Tab 切换  ·  ↑↓ 选择"))
-        footer.addWidget(self._keyboard_hint)
-        footer.addStretch(1)
+        self._keyboard_hint.setMinimumWidth(0)
+        for widget in self._lists:
+            widget.drag_status.connect(self.set_status_hint)
+        footer.addWidget(self._keyboard_hint, 1)
+        self._btn_prompt = QToolButton(card)
+        self._btn_prompt.setObjectName("btnText")
+        self._btn_prompt.clicked.connect(self._prompt_action)
         self._btn_preview_mode = QToolButton(card)
         self._btn_preview_mode.setObjectName("btnText")
-        self._btn_preview_mode.setFixedHeight(40)
         self._btn_preview_mode.clicked.connect(self._toggle_preview)
-        footer.addWidget(self._btn_preview_mode)
-        self._btn_activate = QPushButton("复制内容  ↵", card)
+        for button in (self._btn_prompt, self._btn_preview_mode):
+            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            button.setIconSize(QSize(17, 17))
+            button.setFixedHeight(38)
+            footer.addWidget(button)
+        self._btn_activate = QPushButton(card)
         self._btn_activate.setObjectName("btnPrimary")
-        self._btn_activate.setMinimumSize(136, 44)
+        self._btn_activate.setLayoutDirection(Qt.RightToLeft)
+        self._btn_activate.setMinimumSize(122, 42)
         self._btn_activate.setAutoDefault(False)
         self._btn_activate.clicked.connect(lambda: self._activate_current())
+        footer.addStretch(0)
         footer.addWidget(self._btn_activate)
+        nav_line = QFrame(card)
+        footer_line = QFrame(card)
+        for rule in (nav_line, footer_line):
+            rule.setObjectName("rule")
+            rule.setFixedHeight(1)
 
         body = QVBoxLayout(card)
         self._body_layout = body
         body.setContentsMargins(16, 12, 16, 14)
-        body.setSpacing(8)
+        body.setSpacing(9)
         body.addLayout(title_bar)
-        body.addWidget(self._search)
-        body.addLayout(navigation_row)
+        body.addLayout(search_row)
+        nav = QVBoxLayout()
+        nav.setSpacing(0)
+        nav.addWidget(self._navigation)
+        nav.addWidget(nav_line)
+        body.addLayout(nav)
+        body.addWidget(self._categories)
         body.addWidget(self._batch_bar)
         body.addWidget(self._tabs, 1)
-        body.addWidget(self._empty_state)
+        body.addWidget(self._empty, 1)
         body.addLayout(pager)
+        body.addWidget(footer_line)
         body.addLayout(footer)
 
         root = QVBoxLayout(self)
@@ -1529,11 +1623,22 @@ class ClipPanel(QWidget):
         # so its coordinate space matches self.width()/height() used in resizeEvent.
         self._grip = QSizeGrip(self)
         self._grip.raise_()
-        self._apply_styles()
-        self._sync_status()
+        self.set_theme(self._theme_mode)
         self._btn_preview_mode.setText("预览")
-        self._btn_preview_mode.setToolTip("空格切换小窗预览；Ctrl+悬停临时预览")
-        self._sync_tooltips()
+        self._btn_preview_mode.setToolTip("空格切换小窗预览，Ctrl+悬停临时预览")
+        self.set_status_hint("")
+        self._apply_filter()
+        for control in (*self.findChildren(QAbstractButton), self._navigation, self._categories.tabs):
+            control.setCursor(Qt.PointingHandCursor)
+        focus_order = (
+            self._search, self._btn_more_types, self._btn_new_prompt, self._navigation,
+            self._categories.tabs, self._categories.manage, self._btn_top, self._btn_del_fav,
+            self._btn_del_history, *self._lists, self._btn_prev_page, self._btn_next_page,
+            self._btn_prompt, self._btn_preview_mode, self._btn_activate, self._btn_pause,
+            self._btn_settings, self._btn_more, self._btn_close,
+        )
+        for first, second in zip(focus_order, focus_order[1:]):
+            QWidget.setTabOrder(first, second)
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
@@ -1546,8 +1651,8 @@ class ClipPanel(QWidget):
     def set_data(self, items: list[ClipboardItem], favorites: list[tuple[str, ClipboardItem]]) -> None:
         self._all_items = items
         self._favorites = favorites
-        self._delegate_all.clear_caches(keep_thumbnails=True)
-        self._delegate_fav.clear_caches(keep_thumbnails=True)
+        for widget in self._lists:
+            widget.itemDelegate().clear_caches(keep_thumbnails=True)
         live_keys = {self._item_cache_key(item) for item in items}
         live_keys.update(self._item_cache_key(item) for _, item in favorites)
         self._live_keys = live_keys
@@ -1562,7 +1667,6 @@ class ClipPanel(QWidget):
             len(item.raw_bytes or b"") + len(item.image_bytes or b"")
             for item in self._visual_blob_cache.values()
         )
-        self._tab_dirty = [True, True]
         if self.isVisible():
             self._apply_filter()
 
@@ -1577,13 +1681,12 @@ class ClipPanel(QWidget):
         colors = theme_colors(self._theme_mode)
         dpr = self._image_dpr(self)
         for kind in ("text", "files", "link", "image", "html", "rtf"):
-            type_icon(kind, colors["muted"], 24, dpr)
-        type_icon("star", colors["muted"], 20, dpr, False)
-        type_icon("star", colors["accent"], 20, dpr, True)
+            type_icon(kind, colors["icon"], 20, dpr)
+        type_icon("star", colors["muted"], 18, dpr, False)
+        type_icon("star", colors["star"], 18, dpr, True)
         if not self.isVisible():
             try:
-                if self._tab_dirty[0] or (self._all_items and self._list_all.count() == 0):
-                    self._apply_filter(reset_selection=True)
+                self._apply_filter(reset_selection=True)
                 self.ensurePolished()
                 self.grab()
             except Exception:
@@ -1597,7 +1700,7 @@ class ClipPanel(QWidget):
             self._programmatic_resize = False
 
     def set_status_hint(self, message: str) -> None:
-        self._keyboard_hint.setText(message or "Tab 切换  ·  ↑↓ 选择")
+        self._keyboard_hint.setText(message or "Tab 切换   ·   ↑ ↓ 选择")
 
     def _emit_resized(self) -> None:
         if self._on_resize is not None and not self._panel_closed:
@@ -1741,18 +1844,13 @@ class ClipPanel(QWidget):
     def _show_near_cursor(self) -> None:
         if not self._keep_open_after_favorite_drop:
             self._filter_timer.stop()
-            self._search.blockSignals(True)
-            self._search.setText("")
-            self._search.blockSignals(False)
+            with QSignalBlocker(self._search):
+                self._search.clear()
+            self._sync_search_key()
             self._active_category = "all"
             self._sync_more_types()
-            self._tabs.blockSignals(True)
-            self._tabs.setCurrentIndex(0)
-            self._tabs.blockSignals(False)
-            self._all_page = 0
-            self._fav_page = 0
-            self._navigation.setCurrentIndex(0)
-            self._apply_filter(reset_selection=True)
+            self._categories.reset_filter()
+            self._show_filtered_tab(HISTORY, reset_selection=True)
 
         cursor_pos = QCursor.pos()
         screen = QGuiApplication.screenAt(cursor_pos) or QGuiApplication.primaryScreen()
@@ -1781,11 +1879,11 @@ class ClipPanel(QWidget):
         painter.setPen(Qt.NoPen)
         card_rect = self._card.geometry()
         for expand, alpha in ((8, 5), (6, 9), (4, 14), (2, 20)):
-            painter.setBrush(QColor(0, 0, 0, alpha))
+            painter.setBrush(QColor(20, 37, 63, alpha))
             painter.drawRoundedRect(
                 card_rect.adjusted(-expand, -expand + 2, expand, expand + 2),
-                14 + expand // 2,
-                14 + expand // 2,
+                16 + expand // 2,
+                16 + expand // 2,
             )
         painter.end()
 
@@ -1804,10 +1902,7 @@ class ClipPanel(QWidget):
             self._toggle_current_favorite()
             return
         if event.key() == Qt.Key_Delete:
-            if self._tabs.currentIndex() == 1:
-                self._remove_selected_favorites()
-            else:
-                self._delete_selected_history()
+            self._delete_current()
             return
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and self.hasFocus():
             paste_override = False if event.modifiers() & Qt.ControlModifier else None
@@ -1829,8 +1924,8 @@ class ClipPanel(QWidget):
             pass
         self._render_popup_image()
         if hasattr(self, "_body_layout"):
-            self._body_layout.setSpacing(4 if self.height() < 500 else 8)
-            self._keyboard_hint.setVisible(self.width() >= 500)
+            self._body_layout.setSpacing(5 if self.height() < 500 else 9)
+            self._sync_compact_layout()
             if self._preview_popup.isVisible() and self._popup_item is not None:
                 self._position_preview_popup()
         preview_resize_timer = getattr(self, "_preview_resize_timer", None)
@@ -1862,7 +1957,7 @@ class ClipPanel(QWidget):
         self._focus_watch_timer.stop()
         self._was_active = False
         self._keep_open_after_favorite_drop = False
-        for widget in (self._list_all, self._list_fav):
+        for widget in self._lists:
             widget.cancel_pending_drag()
         self._visual_blob_pending.clear()
         self._visual_blob_waiting.clear()
@@ -1885,7 +1980,7 @@ class ClipPanel(QWidget):
             self._auto_hide_timer.start()
 
     def _on_favorite_file_copied(self) -> None:
-        if self.isVisible() and self._tabs.currentIndex() == 1:
+        if self.isVisible() and self._tabs.currentIndex() == FAVORITES:
             # The drop target can keep foreground focus until the next click.
             self._keep_open_after_favorite_drop = True
             self._auto_hide_timer.stop()
@@ -1947,7 +2042,7 @@ class ClipPanel(QWidget):
             self._keep_open_after_favorite_drop or not self._was_active or self.isActiveWindow()
         ):
             return
-        if self._list_all._drag_starting or self._list_fav._drag_starting:
+        if any(widget._drag_starting for widget in self._lists):
             return
         if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
             return
@@ -2010,19 +2105,24 @@ class ClipPanel(QWidget):
         super().mouseReleaseEvent(event)
 
     def eventFilter(self, obj, event):  # type: ignore[override]
+        if obj is self._search and event.type() == QEvent.Type.Resize:
+            self._sync_search_key()
         if event.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick) and event.button() == Qt.LeftButton:
             if event.type() == QEvent.Type.MouseButtonRelease and self._ignore_star_release:
                 self._ignore_star_release = False
-                if obj in (self._list_all.viewport(), self._list_fav.viewport()):
+                if any(obj is widget.viewport() for widget in self._lists):
                     return True
-            for widget in (self._list_all, self._list_fav):
+            for widget in self._lists:
                 if obj is widget.viewport():
                     pos = event.position().toPoint()
-                    if pos.x() >= widget.viewport().width() - 44 and self._toggle_favorite is not None:
+                    if pos.x() >= widget.viewport().width() - 44 and (widget is self._list_prompts or self._toggle_favorite is not None):
                         widget_item = widget.itemAt(pos)
                         if widget_item is not None:
                             if event.type() == QEvent.Type.MouseButtonDblClick:
                                 self._ignore_star_release = True
+                            elif widget is self._list_prompts:
+                                widget.setCurrentItem(widget_item)
+                                self._pin_prompt()
                             elif widget is self._list_fav:
                                 fav_id = widget_item.data(ROLE_FAV_ID)
                                 if isinstance(fav_id, str) and (
@@ -2046,7 +2146,7 @@ class ClipPanel(QWidget):
 
         if (
             event.type() == QEvent.Type.InputMethod
-            and obj in (self._list_all, self._list_fav)
+            and obj in self._lists
             and self._panel_has_focus()
         ):
             committed = event.commitString()
@@ -2056,10 +2156,27 @@ class ClipPanel(QWidget):
                 return True
 
         if event.type() == QEvent.Type.KeyPress:
+            # During the first events of a modal window, focusWidget can still
+            # point at the panel. Never route editor shortcuts to clipboard actions.
+            if (not isinstance(obj, QWidget) or obj.window() is not self
+                    or QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None):
+                return super().eventFilter(obj, event)
             key = event.key()
-            content_focus = obj in (self._search, self._list_all, self._list_fav, self._list_all.viewport(), self._list_fav.viewport())
+            content_focus = obj is self._search or obj in self._lists or any(obj is w.viewport() for w in self._lists)
             main_focus = self._panel_has_focus() and QApplication.focusWidget().window() is self
             modifiers = event.modifiers()
+            if main_focus and modifiers == Qt.ControlModifier:
+                if key in (Qt.Key_1, Qt.Key_2, Qt.Key_3):
+                    self._tabs.setCurrentIndex(key - Qt.Key_1)
+                    self._search.setFocus()
+                    self._search.selectAll()
+                    return True
+                if key == Qt.Key_N:
+                    self._open_prompt()
+                    return True
+            if main_focus and key == Qt.Key_F2 and self._tabs.currentIndex() == PROMPTS:
+                self._prompt_action()
+                return True
             if main_focus and key == Qt.Key_F and modifiers & Qt.ControlModifier and not modifiers & (Qt.AltModifier | Qt.MetaModifier):
                 self._search.setFocus()
                 self._search.selectAll()
@@ -2074,10 +2191,7 @@ class ClipPanel(QWidget):
                     self.hide()
                 return True
             if main_focus and content_focus and obj is not self._search and key == Qt.Key_Delete and modifiers == Qt.NoModifier:
-                if self._tabs.currentIndex() == 1:
-                    self._remove_selected_favorites()
-                else:
-                    self._delete_selected_history()
+                self._delete_current()
                 return True
             if (
                 main_focus
@@ -2094,7 +2208,7 @@ class ClipPanel(QWidget):
             if main_focus and isinstance(obj, QAbstractButton) and obj.hasFocus() and key in (Qt.Key_Return, Qt.Key_Enter):
                 obj.click()
                 return True
-            if content_focus and key in (Qt.Key_Return, Qt.Key_Enter):
+            if (content_focus or obj in (self._navigation, self._categories.tabs)) and key in (Qt.Key_Return, Qt.Key_Enter):
                 self._activate_current(paste_override=False if event.modifiers() & Qt.ControlModifier else None)
                 return True
             if obj is self._search and key in (Qt.Key_Up, Qt.Key_Down):
@@ -2110,12 +2224,12 @@ class ClipPanel(QWidget):
                     widget.scrollToItem(widget.currentItem(), QAbstractItemView.EnsureVisible)
                     widget.setFocus()
                 return True
-            if main_focus and key == Qt.Key_Space and event.modifiers() == Qt.NoModifier and obj in (self._list_all, self._list_fav):
+            if main_focus and key == Qt.Key_Space and event.modifiers() == Qt.NoModifier and obj in self._lists:
                 self._toggle_preview()
                 return True
             if (
                 main_focus
-                and obj in (self._list_all, self._list_fav)
+                and obj in self._lists
                 and modifiers in (Qt.NoModifier, Qt.ShiftModifier)
             ):
                 if key == Qt.Key_Backspace:
@@ -2136,7 +2250,7 @@ class ClipPanel(QWidget):
                 return True
 
         if event.type() in (QEvent.Type.MouseMove, QEvent.Type.Leave):
-            for widget in (self._list_all, self._list_fav):
+            for widget in self._lists:
                 if obj is widget.viewport():
                     if (
                         event.type() == QEvent.Type.MouseMove
@@ -2182,32 +2296,14 @@ class ClipPanel(QWidget):
             return 0
         return (total + self._PAGE_SIZE - 1) // self._PAGE_SIZE
 
-    def _get_page_index(self, favorites: bool) -> int:
-        return self._fav_page if favorites else self._all_page
-
-    def _set_page_index(self, favorites: bool, value: int) -> None:
-        if favorites:
-            self._fav_page = max(0, value)
-        else:
-            self._all_page = max(0, value)
-
-    def _page_start(self, favorites: bool) -> int:
-        return self._get_page_index(favorites) * self._PAGE_SIZE
-
-    def _clamp_page_index(self, total: int, favorites: bool) -> int:
-        page_count = self._page_count_for(total)
-        if page_count <= 0:
-            self._set_page_index(favorites, 0)
-            return 0
-        current = min(self._get_page_index(favorites), page_count - 1)
-        self._set_page_index(favorites, current)
-        return current
+    def _tab_counts(self) -> tuple[int, int, int]:
+        return len(self._filtered_items), len(self._fav_filtered), len(self._prompt_filtered)
 
     def _sync_pagination(self) -> None:
-        is_fav_tab = self._tabs.currentIndex() == 1
-        total = len(self._fav_filtered) if is_fav_tab else len(self._filtered_items)
+        index = self._tabs.currentIndex()
+        total = self._tab_counts()[index]
         page_count = self._page_count_for(total)
-        page_index = self._clamp_page_index(total, is_fav_tab)
+        page_index = self._pages[index]
         for control in (self._btn_prev_page, self._btn_next_page, self._page_label):
             control.setVisible(page_count > 1)
 
@@ -2222,19 +2318,12 @@ class ClipPanel(QWidget):
         self._btn_next_page.setEnabled(page_index + 1 < page_count)
 
     def _change_page(self, delta: int) -> None:
-        is_fav_tab = self._tabs.currentIndex() == 1
-        total = len(self._fav_filtered) if is_fav_tab else len(self._filtered_items)
-        page_count = self._page_count_for(total)
-        if page_count <= 1:
-            return
-
-        current = self._clamp_page_index(total, is_fav_tab)
-        target = max(0, min(page_count - 1, current + delta))
-        if target == current:
-            return
-
-        self._set_page_index(is_fav_tab, target)
-        self._refresh_lists(preserve_selection=False)
+        index = self._tabs.currentIndex()
+        page_count = self._page_count_for(self._tab_counts()[index])
+        target = self._pages[index] + delta
+        if 0 <= target < page_count:
+            self._pages[index] = target
+            self._refresh_lists(preserve_selection=False)
 
     def _row_text(self, it: ClipboardItem) -> tuple[str, str]:
         cache_key = self._item_cache_key(it)
@@ -2246,34 +2335,41 @@ class ClipPanel(QWidget):
         return val
 
     def _refresh_lists(self, preserve_selection: bool = True) -> None:
-        fav_ids = {fid for fid, _ in self._favorites}
         active_tab = self._tabs.currentIndex()
-        self._tab_dirty[1 - active_tab] = True
+        widget = self._current_list()
 
         def key(widget_item):
             if widget_item is None:
                 return None
+            prompt = widget_item.data(ROLE_PROMPT)
+            if prompt is not None:
+                return prompt.id
             favorite_id = widget_item.data(ROLE_FAV_ID)
             if favorite_id is not None:
                 return ("favorite", favorite_id)
             value = widget_item.data(ROLE_ITEM)
-            if value is None:
-                return None
-            return value.record_key
+            return value.record_key if value is not None else None
 
-        widget, favorites = (self._list_fav, True) if active_tab == 1 else (self._list_all, False)
-        self._tab_dirty[active_tab] = False
-        rows = self._fav_filtered if favorites else self._filtered_items
-        start = self._clamp_page_index(len(rows), favorites) * self._PAGE_SIZE
-        page = [(fid, it, True) for fid, it in rows[start:start + self._PAGE_SIZE]] if favorites else [
-            (None, it, self._fav_id_for_item(it, fav_ids) is not None)
-            for it in rows[start:start + self._PAGE_SIZE]
-        ]
+        count = self._page_count_for(self._tab_counts()[active_tab])
+        self._pages[active_tab] = min(self._pages[active_tab], max(0, count - 1))
+        start = self._pages[active_tab] * self._PAGE_SIZE
+        span = slice(start, start + self._PAGE_SIZE)
+        if active_tab == PROMPTS:
+            page = [(None, p.item, False, p) for p in self._prompt_filtered[span]]
+        elif active_tab == FAVORITES:
+            page = [(fid, it, True, None) for fid, it in self._fav_filtered[span]]
+        else:
+            fav_ids = {fid for fid, _ in self._favorites}
+            page = [
+                (None, it, self._fav_id_for_item(it, fav_ids) is not None, None)
+                for it in self._filtered_items[span]
+            ]
         unchanged = widget.count() == len(page) and all(
             widget.item(index).data(ROLE_ITEM) is it
             and widget.item(index).data(ROLE_FAV_ID) == fid
             and bool(widget.item(index).data(ROLE_IS_FAVORITE)) == favorite
-            for index, (fid, it, favorite) in enumerate(page)
+            and widget.item(index).data(ROLE_PROMPT) is prompt
+            for index, (fid, it, favorite, prompt) in enumerate(page)
         )
         if unchanged:
             if not preserve_selection and widget.count():
@@ -2292,16 +2388,25 @@ class ClipPanel(QWidget):
                 widget.clear()
                 current_row = None
                 anchor_item = None
-                for fid, it, favorite in page:
+                for fid, it, favorite, prompt in page:
                     item = QListWidgetItem()
                     item.setData(ROLE_ITEM, it)
                     item.setData(ROLE_FAV_ID, fid)
                     item.setData(ROLE_IS_FAVORITE, favorite)
-                    title, subtitle = self._row_text(it)
+                    if prompt is not None:
+                        item.setData(ROLE_PROMPT, prompt)
+                        title, subtitle = prompt.title, _clean_preview(it)
+                        if subtitle.startswith(title):
+                            subtitle = subtitle[len(title):].strip() or f"{len(it.text or ''):,} 字"
+                    else:
+                        title, subtitle = self._row_text(it)
                     item.setData(ROLE_TITLE, title)
                     item.setData(ROLE_SUBTITLE, subtitle)
                     item.setData(Qt.AccessibleTextRole, title)
-                    item.setData(Qt.AccessibleDescriptionRole, subtitle)
+                    description = subtitle
+                    if prompt is not None:
+                        description = ("已置顶，" if prompt.pinned else "") + f"{prompt.category}，{subtitle}"
+                    item.setData(Qt.AccessibleDescriptionRole, description)
                     widget.addItem(item)
                     item_key = key(item)
                     if item_key in selected:
@@ -2333,8 +2438,6 @@ class ClipPanel(QWidget):
     def _set_category(self, category: str) -> None:
         self._active_category = category
         self._sync_more_types()
-        self._all_page = 0
-        self._fav_page = 0
         self._apply_filter()
 
     @staticmethod
@@ -2347,7 +2450,7 @@ class ClipPanel(QWidget):
         cat = self._active_category
         changed = (q, cat) != self._last_filter
         if changed or reset_selection:
-            self._all_page = self._fav_page = 0
+            self._pages = [0, 0, 0]
         self._last_filter = (q, cat)
 
         def _preview_lc(it: ClipboardItem) -> str:
@@ -2375,10 +2478,23 @@ class ClipPanel(QWidget):
             self._filtered_items = [it for it in self._all_items if _matches_query(it)]
             self._fav_filtered = [(fid, it) for fid, it in self._favorites if _matches_query(it)]
 
-        for index, title in enumerate((f"最近记录 {len(self._filtered_items)}", f"收藏 {len(self._fav_filtered)}")):
-            self._tabs.setTabText(index, title)
-            self._navigation.setTabText(index, title)
+        self._filter_prompts(q)
+        self._sync_tab_labels()
         self._refresh_lists(preserve_selection=not (changed or reset_selection))
+
+    def _filter_prompts(self, query: str) -> None:
+        category = self._categories.current
+        self._prompt_filtered = [
+            p for p in self._prompts.entries if (not category or p.category == category) and p.matches(query)
+        ]
+
+    def _on_prompt_category_changed(self) -> None:
+        self._pages[PROMPTS] = 0
+        self._filter_prompts(self._search.text().strip().lower())
+        self._sync_tab_labels()
+        self._refresh_lists(preserve_selection=False)
+        if not self._categories.tabs.hasFocus():
+            self._search.setFocus()
 
     def _update_preview(self, force: bool = False) -> None:
         if not self._preview_open:
@@ -2400,14 +2516,14 @@ class ClipPanel(QWidget):
         """Request a size-appropriate image after a resize settles."""
         if self._panel_closed:
             return
-        if self._preview_popup.isVisible() and self._popup_item is not None:
+        if self._preview_popup.isVisible() and self._popup_item is not None and self._popup_item.item_type == "image":
             self._render_preview_content(
                 self._popup_item,
                 self._popup_meta,
                 self._popup_text,
                 self._popup_image,
                 self._popup_stack,
-                )
+            )
 
     def _render_preview_content(
         self,
@@ -2462,7 +2578,7 @@ class ClipPanel(QWidget):
             return
 
         text = it.text or ""
-        if len(text) > 12000:
+        if len(text) > 12000 and self._tabs.currentIndex() != PROMPTS:
             text = text[:12000] + "\n…"
         text_widget.setPlainText(text)
         stack.setCurrentWidget(text_widget)
@@ -2518,6 +2634,12 @@ class ClipPanel(QWidget):
         height = min(380 if item.item_type == "image" else 260, area.height())
         self._preview_popup.resize(width, height)
         self._render_preview_content(item, self._popup_meta, self._popup_text, self._popup_image, self._popup_stack)
+        self._popup_title.setText("预览")
+        if self._tabs.currentIndex() == PROMPTS:
+            prompt = next((p for p in self._prompt_filtered if p.item is item), None)
+            if prompt:
+                self._popup_title.setText(self._popup_title.fontMetrics().elidedText(prompt.title, Qt.ElideRight, width - 175))
+                self._popup_meta.setText(f"提示词 · {len(item.text or ''):,} 字")
         self._position_preview_popup()
         self._preview_popup.show()
 
@@ -2597,7 +2719,7 @@ class ClipPanel(QWidget):
         return result
 
     def _delete_selected_history(self) -> None:
-        if self._delete_items is None:
+        if self._delete_items is None or self._tabs.currentIndex() != HISTORY:
             return
         items = self._selected_history_items()
         if not items:
@@ -2608,7 +2730,7 @@ class ClipPanel(QWidget):
         reply = QMessageBox.question(
             self,
             "删除历史记录",
-            f"确定删除选中的 {len(items)} 条历史记录吗？收藏内容不受影响。",
+            f"确定删除选中的 {len(items)} 条历史记录吗？收藏和提示词不受影响。",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -2619,7 +2741,107 @@ class ClipPanel(QWidget):
             QMessageBox.warning(self, "删除失败", msg or "历史记录删除失败")
 
     def _current_list(self) -> QListWidget:
-        return self._list_fav if self._tabs.currentIndex() == 1 else self._list_all
+        return self._lists[self._tabs.currentIndex()]
+
+    def _delete_current(self) -> None:
+        if self._tabs.currentIndex() == PROMPTS:
+            self._delete_prompt()
+        elif self._tabs.currentIndex() == FAVORITES:
+            self._remove_selected_favorites()
+        else:
+            self._delete_selected_history()
+
+    def _current_prompt(self) -> Prompt | None:
+        row = self._list_prompts.currentItem()
+        return row.data(ROLE_PROMPT) if row is not None and self._tabs.currentIndex() == PROMPTS else None
+
+    @staticmethod
+    def _can_save_prompt(item: ClipboardItem | None) -> bool:
+        return bool(item and item.item_type in ("text", "html", "rtf") and item.text and item.text.strip())
+
+    def _prompt_action(self) -> None:
+        if self._filter_timer.isActive():
+            self._filter_timer.stop()
+            self._apply_filter()
+        if self._tabs.currentIndex() == PROMPTS:
+            prompt = self._current_prompt()
+            if prompt:
+                self._open_prompt(original=prompt)
+        else:
+            item = self._item_at_current_row()
+            if self._can_save_prompt(item):
+                self._open_prompt(body=item.text or "")
+
+    def _open_prompt(self, *, original: Prompt | None = None, body: str = "") -> None:
+        if self._prompts.error:
+            QMessageBox.warning(self, "无法保存提示词", self._prompts.error)
+            return
+        self._close_preview()
+        selected = self._categories.current if self._tabs.currentIndex() == PROMPTS else ""
+        dlg = PromptDialog(self._prompts, self, original=original, body=body, category=selected)
+        try:
+            if dlg.exec() != QDialog.Accepted or dlg.saved is None:
+                return
+            saved = dlg.saved
+        finally:
+            dlg.deleteLater()
+            self._resume_after_dialog()
+        self._categories.select(saved.category if selected else "")
+        if not saved.matches(self._search.text().strip().lower()):
+            self._search.clear()
+        self._filter_timer.stop()
+        self._show_filtered_tab(PROMPTS)
+        self._reveal_prompt(saved.id)
+
+    def _resume_after_dialog(self) -> None:
+        # Closing a tool dialog can leave Qt without a focused window for one event turn.
+        if self.isVisible():
+            self._auto_hide_timer.stop()
+            self.activateWindow()
+
+    def _reveal_prompt(self, prompt_id: str) -> None:
+        for index, prompt in enumerate(self._prompt_filtered):
+            if prompt.id == prompt_id:
+                page, row = divmod(index, self._PAGE_SIZE)
+                if self._pages[PROMPTS] != page:
+                    self._pages[PROMPTS] = page
+                    self._refresh_lists(preserve_selection=False)
+                self._list_prompts.setCurrentRow(row)
+                self._list_prompts.scrollToItem(self._list_prompts.currentItem())
+                self._list_prompts.setFocus()
+                return
+
+    def _pin_prompt(self) -> None:
+        prompt = self._current_prompt()
+        if not prompt:
+            return
+        try:
+            self._prompts.toggle_pin(prompt)
+        except OSError as exc:
+            QMessageBox.warning(self, "置顶状态未保存", str(exc))
+            return
+        self._apply_filter()
+        self._reveal_prompt(prompt.id)
+
+    def _delete_prompt(self) -> None:
+        prompt = self._current_prompt()
+        if not prompt:
+            return
+        response = QMessageBox.question(
+            self, "删除提示词", f"确定删除「{prompt.title}」吗？历史和收藏不受影响。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        self._resume_after_dialog()
+        if response != QMessageBox.Yes:
+            return
+        try:
+            self._prompts.delete(prompt)
+        except OSError as exc:
+            QMessageBox.warning(self, "提示词未删除", str(exc))
+            return
+        self._apply_filter()
+        if not self._list_prompts.count():
+            self._search.setFocus()
 
     def _item_at_current_row(self) -> ClipboardItem | None:
         current_item = self._current_list().currentItem()
@@ -2628,7 +2850,7 @@ class ClipPanel(QWidget):
         return current_item.data(ROLE_ITEM)
 
     def _fav_id_at_current_row(self) -> str | None:
-        if self._tabs.currentIndex() != 1:
+        if self._tabs.currentIndex() != FAVORITES:
             return None
         current_item = self._list_fav.currentItem()
         if current_item is None:
@@ -2636,6 +2858,9 @@ class ClipPanel(QWidget):
         return current_item.data(ROLE_FAV_ID)
 
     def _toggle_current_favorite(self) -> None:
+        if self._tabs.currentIndex() == PROMPTS:
+            self._pin_prompt()
+            return
         it = self._item_at_current_row()
         if it is None:
             return
@@ -2705,7 +2930,7 @@ class ClipPanel(QWidget):
         self._confirm_and_remove_favorites(self._selected_favorite_ids())
 
     def _move_selected_favorites_to_top(self) -> None:
-        if self._tabs.currentIndex() != 1 or self._reorder_favorites is None:
+        if self._tabs.currentIndex() != FAVORITES or self._reorder_favorites is None:
             return
         if (self._search.text() or "").strip() or self._active_category != "all":
             return
@@ -2726,7 +2951,7 @@ class ClipPanel(QWidget):
                 self._favorites = self._get_favorites()
             except Exception:
                 pass
-        self._fav_page = 0
+        self._pages[FAVORITES] = 0
         self._apply_filter()
         self._list_fav.clearSelection()
         for row in range(min(len(ordered_selected), self._list_fav.count())):
@@ -2735,14 +2960,14 @@ class ClipPanel(QWidget):
             self._list_fav.setCurrentRow(0, QItemSelectionModel.NoUpdate)
 
     def _move_favorite(self, delta: int) -> None:
-        if self._tabs.currentIndex() != 1 or self._reorder_favorites is None:
+        if self._tabs.currentIndex() != FAVORITES or self._reorder_favorites is None:
             return
         if (self._search.text() or "").strip() or self._active_category != "all":
             return
         row = self._list_fav.currentRow()
         if row < 0:
             return
-        global_row = self._page_start(True) + row
+        global_row = self._pages[FAVORITES] * self._PAGE_SIZE + row
         if global_row < 0 or global_row >= len(self._favorites):
             return
         target = global_row + delta
@@ -2756,9 +2981,9 @@ class ClipPanel(QWidget):
                 self._favorites = self._get_favorites()
             except Exception:
                 pass
-        self._fav_page = target // self._PAGE_SIZE
+        self._pages[FAVORITES] = target // self._PAGE_SIZE
         self._apply_filter()
-        self._tabs.setCurrentIndex(1)
+        self._tabs.setCurrentIndex(FAVORITES)
         self._list_fav.setCurrentRow(target % self._PAGE_SIZE)
 
     def _can_reorder_favorites(self) -> bool:
@@ -2791,19 +3016,25 @@ class ClipPanel(QWidget):
         self._apply_filter()
         for row_index, (fav_id, _) in enumerate(self._fav_filtered):
             if fav_id == src_id:
-                self._fav_page = row_index // self._PAGE_SIZE
+                self._pages[FAVORITES] = row_index // self._PAGE_SIZE
                 self._apply_filter()
                 self._list_fav.setCurrentRow(row_index % self._PAGE_SIZE)
                 break
 
+    def _show_filtered_tab(self, index: int, reset_selection: bool = False) -> None:
+        with QSignalBlocker(self._tabs):
+            self._tabs.setCurrentIndex(index)
+        self._navigation.setCurrentIndex(index)
+        self._sync_tab_controls()
+        self._apply_filter(reset_selection=reset_selection)
+
     def _on_tab_changed(self) -> None:
-        idx = self._tabs.currentIndex()
-        if 0 <= idx < len(self._tab_dirty) and self._tab_dirty[idx]:
-            self._refresh_lists(preserve_selection=True)
-            return
-        self._sync_tooltips()
-        self._sync_pagination()
-        self._update_preview()
+        self._sync_tab_controls()
+        if self._filter_timer.isActive():
+            self._filter_timer.stop()
+            self._apply_filter()
+        else:
+            self._refresh_lists()
 
     def _fav_id_for_item(self, it: ClipboardItem, fav_ids: set[str]) -> str | None:
         fid = None
@@ -2829,12 +3060,24 @@ class ClipPanel(QWidget):
         if item_obj is None:
             return
         menu = QMenu(widget)
+        if widget is self._list_prompts:
+            prompt = it.data(ROLE_PROMPT)
+            menu.addAction("仅复制正文", lambda: self._activate_current(False))
+            menu.addAction("编辑提示词…", self._prompt_action)
+            menu.addAction("取消置顶" if prompt.pinned else "置顶", self._pin_prompt)
+            menu.addSeparator()
+            menu.addAction("删除提示词…", self._delete_prompt)
+            menu.exec(widget.viewport().mapToGlobal(pos))
+            menu.deleteLater()
+            return
         act_fav = None
         if widget is self._list_all:
             act_fav = menu.addAction("取消收藏" if bool(it.data(ROLE_IS_FAVORITE)) else "收藏")
         act_edit = None
         if item_obj.item_type == "text":
             act_edit = menu.addAction("编辑文本")
+        if self._can_save_prompt(item_obj):
+            menu.addAction("存为提示词…", self._prompt_action)
         act_del = None
         act_del_history = None
         act_up = None
@@ -2859,6 +3102,7 @@ class ClipPanel(QWidget):
         else:
             act_del_history = menu.addAction("删除历史记录")
         chosen = menu.exec(widget.mapToGlobal(pos))
+        menu.deleteLater()
         if act_fav is not None and chosen == act_fav:
             self._toggle_current_favorite()
         elif act_edit is not None and chosen == act_edit:
@@ -2881,7 +3125,7 @@ class ClipPanel(QWidget):
         if it is None or it.item_type != "text":
             return
 
-        from_favorites = self._tabs.currentIndex() == 1
+        from_favorites = self._tabs.currentIndex() == FAVORITES
         old_text = it.text or ""
         new_text = self._open_text_edit_dialog(old_text)
         if new_text is None or new_text == old_text:
@@ -2931,43 +3175,152 @@ class ClipPanel(QWidget):
         editor.selectAll()
         editor.setFocus()
         if dlg.exec() != QDialog.Accepted:
+            dlg.deleteLater()
             return None
-        return editor.toPlainText()
+        text = editor.toPlainText()
+        dlg.deleteLater()
+        return text
 
     def _sync_status(self) -> None:
-        self._status.setText("已暂停记录" if self._paused else "正在记录")
-        self._status.setProperty("paused", self._paused)
-        self._btn_pause.setText("继续" if self._paused else "暂停")
-        self._btn_pause.setToolTip("继续记录剪贴板" if self._paused else "暂停记录剪贴板")
-        self._status.style().unpolish(self._status)
-        self._status.style().polish(self._status)
+        self._status.setText("已暂停" if self._paused else "正在记录")
+        label = "继续记录剪贴板" if self._paused else "暂停记录剪贴板"
+        self._btn_pause.setToolTip(label)
+        self._btn_pause.setAccessibleName(label)
+        self._btn_pause.setIcon(control_icon("play" if self._paused else "pause", self._colors["muted"]))
+        for widget in (self._status, self._status_dot):
+            widget.setProperty("paused", self._paused)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+
+    def _sync_search_key(self) -> None:
+        self._search_key.move(self._search.width() - 61, (self._search.height() - 23) // 2)
+        self._search_key.setVisible(not self._search.text() and self._search.width() > 325)
+
+    def _sync_tab_labels(self) -> None:
+        counts = self._tab_counts()
+        for index, name in enumerate(TAB_NAMES):
+            full = f"{name}  {counts[index]}"
+            label = self._count_labels[index]
+            label.setText(str(counts[index]))
+            size = max(21, label.fontMetrics().horizontalAdvance(label.text()) + 12) + 10
+            if self.width() < 510:
+                if self._navigation.tabButton(index, QTabBar.RightSide) is not None:
+                    self._navigation.setTabButton(index, QTabBar.RightSide, None)
+                    label.hide()
+            elif self._navigation.tabButton(index, QTabBar.RightSide) is None or label.width() != size:
+                label.setFixedSize(size, 20)
+                self._navigation.setTabButton(index, QTabBar.RightSide, label)
+            self._tabs.setTabText(index, full)
+            self._navigation.setAccessibleTabName(index, full)
+            self._navigation.setTabToolTip(index, f"{name} · {counts[index]} 条    Ctrl+{index + 1}")
+
+    def _sync_compact_layout(self) -> None:
+        compact = self.width() < 510
+        self._sync_tab_labels()
+        self._keyboard_hint.setVisible(self.width() >= 570)
+        for button in (self._btn_prompt, self._btn_preview_mode):
+            button.setToolButtonStyle(Qt.ToolButtonTextOnly if compact else Qt.ToolButtonTextBesideIcon)
+        self._categories.manage.setToolButtonStyle(Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon)
+        self._btn_new_prompt.setText("新建" if compact else "新建提示词")
+        self._btn_new_prompt.setAccessibleName("新建提示词")
+        self._sync_search_key()
+
+    def _sync_tab_controls(self) -> None:
+        tab = self._tabs.currentIndex()
+        prompts = tab == PROMPTS
+        self._btn_more_types.setVisible(not prompts)
+        self._btn_new_prompt.setVisible(prompts)
+        self._categories.setVisible(prompts)
+        self._act_favorite.setVisible(not prompts)
+        self._act_edit.setVisible(not prompts)
+        self._act_clear.setVisible(not prompts and self._on_clear is not None)
+        self._act_pin.setVisible(prompts)
+        self._act_delete_prompt.setVisible(prompts)
+        self._btn_prompt.setText("编辑" if prompts else "存为提示词")
+        self._act_prompt.setText("编辑提示词…  F2" if prompts else "存为提示词…")
+        self._btn_prompt.setToolTip("编辑提示词  F2" if prompts else "将所选文字另存为提示词")
+        self._btn_prompt.setIcon(control_icon("edit" if prompts else "prompt", self._colors["accent"]))
+        for index, kind in enumerate(("history", "star", "prompt")):
+            color = self._colors["accent" if index == tab else "muted"]
+            self._navigation.setTabIcon(index, control_icon(kind, color))
+            count = self._count_labels[index]
+            count.setProperty("active", index == tab)
+            count.style().unpolish(count)
+            count.style().polish(count)
+        self._search.setPlaceholderText(("搜索复制过的内容", "搜索收藏", "搜索标题、正文或分类")[tab])
+        self._search.setAccessibleName(self._search.placeholderText())
+        self.set_auto_paste(self._auto_paste)
 
     def set_auto_paste(self, enabled: bool) -> None:
         self._auto_paste = bool(enabled)
-        self._btn_activate.setText("粘贴到原窗口  ↵" if enabled else "复制内容  ↵")
-        self._btn_activate.setToolTip("Enter 或双击执行；Ctrl+Enter 始终仅复制")
+        text = "复制提示词" if self._tabs.currentIndex() == PROMPTS else "复制内容"
+        self._btn_activate.setText("粘贴到原窗口" if enabled else text)
+        self._btn_activate.setToolTip("Enter 或双击使用，Ctrl+Enter 始终仅复制")
 
     def set_theme(self, mode: str) -> None:
         self._theme_mode = mode
-        colors = theme_colors(mode)
-        for delegate in (self._delegate_all, self._delegate_fav):
-            delegate.set_colors(colors)
+        self._colors = colors = theme_colors(mode)
         self._apply_styles()
-        for widget in (self._list_all, self._list_fav):
+        dpr = self.devicePixelRatioF()
+        self._logo.setPixmap(app_logo(30, dpr))
+        self._search_icon.setPixmap(type_icon("search", colors["muted"], 19, dpr))
+        self._btn_activate.setIcon(control_icon("enter", colors["accent_text"]))
+        self._btn_new_prompt.setIcon(control_icon("plus", colors["accent"]))
+        self._btn_activate.setIconSize(QSize(17, 17))
+        for control, kind in (
+            (self._btn_close, "close"), (self._btn_settings, "settings"), (self._btn_more, "more"),
+            (self._btn_more_types, "filter"), (self._btn_preview_mode, "eye"), (self._categories.manage, "category"),
+            (self._btn_prev_page, "left"), (self._btn_next_page, "right"), (self._popup_close, "close"),
+        ):
+            control.setIcon(control_icon(kind, colors["muted"]))
+        for widget in self._lists:
+            widget.itemDelegate().set_colors(colors)
             widget.viewport().update()
             if widget._drop_line is not None:
                 widget._drop_line.setStyleSheet(f"background: {colors['accent']};")
+        self._sync_status()
+        self._sync_tab_controls()
+        self._sync_compact_layout()
+        self._sync_tooltips()
         for dialog in self.findChildren(QDialog):
             dialog.setStyleSheet(dialog_styles(mode))
 
     def _show_help(self) -> None:
         dlg = HelpDialog(self)
         dlg.exec()
+        dlg.deleteLater()
+
+    def _sync_empty_state(self) -> None:
+        tab = self._tabs.currentIndex()
+        if tab == PROMPTS and self._prompts.error:
+            icon, title, detail = "prompt", "提示词暂不可用", self._prompts.error
+        elif self._search.text().strip() or (tab != PROMPTS and self._active_category != "all"):
+            icon, title, detail = "search", "没有匹配的内容", "换个关键词，或清除筛选条件"
+        elif tab == PROMPTS:
+            icon = "prompt"
+            title = "这个分类还没有提示词" if self._categories.current else "保存第一条提示词"
+            detail = "点击上方「新建」，也可以在最近记录或收藏中选择「存为提示词」"
+        elif tab == FAVORITES:
+            icon, title, detail = "star", "还没有收藏", "点击记录右侧的星标，把常用内容放在这里"
+        else:
+            icon, title, detail = "clipboard", "还没有记录", "复制文字、图片或文件，就能在这里找到它们"
+        self._empty_icon.setPixmap(type_icon(icon, self._colors["accent"], 25, self.devicePixelRatioF()))
+        self._empty_title.setText(title)
+        self._empty_state.setText(detail)
 
     def _sync_tooltips(self) -> None:
-        is_fav = self._tabs.currentIndex() == 1
+        is_fav = self._tabs.currentIndex() == FAVORITES
         current = self._item_at_current_row()
         selected_count = len(self._current_list().selectedItems())
+        prompts = self._tabs.currentIndex() == PROMPTS
+        prompt = self._current_prompt()
+        can_save = not self._prompts.error and selected_count <= 1 and self._can_save_prompt(current)
+        self._btn_prompt.setVisible(prompts or can_save)
+        self._btn_prompt.setEnabled(can_save)
+        self._act_prompt.setEnabled(can_save)
+        self._act_pin.setEnabled(prompt is not None)
+        self._act_pin.setText("取消置顶（Alt+F）" if prompt and prompt.pinned else "置顶提示词（Alt+F）")
+        self._act_delete_prompt.setEnabled(prompt is not None)
         total = self._current_list().count()
         self._btn_settings.setVisible(self._on_open_settings is not None)
         self._btn_activate.setEnabled(current is not None)
@@ -2980,61 +3333,87 @@ class ClipPanel(QWidget):
         self._batch_bar.setVisible(selected_count > 1)
         self._btn_top.setVisible(is_fav)
         self._btn_del_fav.setVisible(is_fav and bool(self._remove_favorites or self._remove_favorite))
-        self._btn_del_history.setVisible(not is_fav and self._delete_items is not None)
+        self._btn_del_history.setVisible(not (is_fav or prompts) and self._delete_items is not None)
         can_reorder = is_fav and self._reorder_favorites is not None and not self._search.text().strip() and self._active_category == "all"
         self._btn_top.setEnabled(can_reorder)
         self._btn_top.setToolTip("将所选收藏移到最前" if can_reorder else "清除搜索和类型筛选后可调整排序")
         self._tabs.setVisible(total > 0)
-        self._empty_state.setVisible(total == 0)
+        self._empty.setVisible(total == 0)
         if total == 0:
-            filtered = bool(self._search.text().strip()) or self._active_category != "all"
-            self._empty_state.setText("没有匹配的内容\n试试其他关键词，或切换到「全部」" if filtered else "还没有收藏\n点击记录右侧的星标，常用内容随时可取" if is_fav else "复制一段内容，从这里开始\n复制的文本、图片和文件会自动出现在这里")
+            self._sync_empty_state()
         self._btn_preview_mode.setText("关闭预览" if self._preview_open else "预览")
 
     def _apply_styles(self) -> None:
         c = theme_colors(self._theme_mode)
         self.setStyleSheet(f"""
             QWidget {{ font-family: "Microsoft YaHei"; font-size: 14px; color: {c['text']}; }}
-            #card {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 14px; }}
+            #card {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 16px; }}
             QLabel {{ background: transparent; }}
-            #title {{ font-size: 18px; font-weight: 600; }}
+            #title {{ font-size: 19px; font-weight: 600; }}
+            #headerRule, #rule {{ background: {c['rule']}; border: 0; }}
+            #statusDot {{ background: {c['online']}; border-radius: 3px; }}
+            #statusDot[paused="true"] {{ background: {c['danger']}; }}
             #status, #pageLabel, #keyboardHint, #selectionLabel {{ color: {c['muted']}; font-size: 12px; }}
             #status[paused="true"] {{ color: {c['danger']}; }}
+            #searchKey {{ background: {c['key']}; color: {c['muted']}; font-size: 12px;
+                border: 1px solid {c['border']}; border-radius: 5px; }}
             QLineEdit {{ background: {c['surface_alt']}; border: 1px solid {c['border']};
-                border-radius: 8px; padding: 4px 12px; selection-background-color: {c['accent']};
+                border-radius: 9px; padding: 4px 12px; selection-background-color: {c['accent']};
+                placeholder-text-color: {c['muted']};
                 selection-color: {c['accent_text']}; }}
-            QLineEdit:focus {{ border-color: {c['accent']}; }}
+            QLineEdit:focus {{ border-color: {c['accent']}; background: {c['key']}; }}
             QTabWidget::pane {{ border: 0; background: {c['surface']}; }}
             QTabWidget > QWidget {{ background: {c['surface']}; }}
             #navigation {{ background: transparent; }}
+            #tabCount {{ background: {c['surface_alt']}; color: {c['muted']}; border-radius: 6px; margin-right: 10px;
+                font-size: 12px; font-weight: 500; }}
+            #tabCount[active="true"] {{ background: {c['selection']}; color: {c['accent']}; }}
             #navigation::tab {{ background: transparent; color: {c['muted']};
-                border: 0; border-bottom: 2px solid transparent; padding: 9px 12px; margin-right: 12px; }}
-            #navigation::tab:selected {{ color: {c['text']}; border-bottom-color: {c['accent']}; font-weight: 600; }}
+                border: 0; border-bottom: 2px solid transparent; padding: 9px 10px; }}
+            #navigation::tab:selected {{ color: {c['accent']}; border-bottom-color: {c['accent']}; font-weight: 600; }}
             #navigation::tab:hover {{ background: {c['hover']}; }}
             #navigation::tab:focus {{ background: {c['selection']}; }}
+            #categories {{ background: transparent; font-size: 13px; }}
+            #categories::tab {{ color: {c['muted']}; padding: 5px 11px; margin-right: 5px;
+                border-radius: 7px; border: 1px solid transparent; background: {c['surface_alt']}; }}
+            #categories::tab:hover {{ background: {c['hover']}; border-color: {c['border']}; }}
+            #categories::tab:selected {{ color: {c['accent']}; background: {c['selection']};
+                border-color: {c['outline']}; font-weight: 600; }}
+            #categories::tab:focus {{ border-color: {c['accent']}; }}
+            #categories QToolButton {{ background: {c['surface']}; border-radius: 0; padding: 0; }}
             QToolButton, QPushButton {{ background: transparent; border: 1px solid transparent;
-                border-radius: 6px; padding: 5px 9px; }}
+                border-radius: 8px; padding: 5px 9px; }}
             QToolButton:hover, QPushButton:hover {{ background: {c['hover']}; }}
             QToolButton:pressed, QPushButton:pressed {{ background: {c['selection']}; }}
             QToolButton:focus, QPushButton:focus {{ border-color: {c['accent']}; }}
             QToolButton:disabled, QPushButton:disabled {{ color: {c['disabled']}; }}
-            #btnCategoryChip {{ color: {c['muted']}; padding: 4px 20px 4px 10px; }}
+            #btnCategoryChip {{ color: {c['text']}; padding: 4px 20px 4px 10px;
+                background: {c['surface_alt']}; border-color: {c['border']}; }}
+            #btnCategoryChip:hover, #btnCategoryChip:focus {{ border-color: {c['accent']}; }}
+            #btnIcon, #btnHeader {{ padding: 0; }}
+            #newPrompt {{ color: {c['accent']}; background: {c['selection']}; border-color: {c['outline']};
+                padding: 5px 13px; font-weight: 600; }}
+            #newPrompt:hover, #newPrompt:focus {{ border-color: {c['accent']}; }}
+            #newPrompt:pressed {{ background: {c['outline']}; }}
+            #newPrompt:disabled {{ color: {c['disabled']}; background: {c['surface_alt']}; }}
             QToolButton#btnCategoryChip::menu-indicator {{ subcontrol-origin: padding;
                 subcontrol-position: center right; right: 5px; width: 8px; height: 8px; }}
-            QToolButton#btnText::menu-indicator {{ image: none; width: 0; }}
+            QToolButton#btnText::menu-indicator, QToolButton#btnHeader::menu-indicator {{ image: none; width: 0; }}
+            QToolButton#btnText {{ font-size: 13px; padding: 4px 7px; }}
             #btnCategoryChip:checked {{ color: {c['accent']}; background: {c['selection']}; font-weight: 600; }}
-            #btnPrimary {{ background: {c['accent']}; color: {c['accent_text']}; font-weight: 600; padding: 4px 16px; }}
+            #btnPrimary {{ background: {c['accent']}; color: {c['accent_text']}; font-weight: 600; padding: 4px 13px; }}
             #btnPrimary:hover {{ background: {c['accent_hover']}; }}
             #btnPrimary:pressed {{ background: {c['accent_pressed']}; }}
-            #btnPrimary:focus {{ border: 2px solid {c['text']}; padding: 3px 15px; }}
+            #btnPrimary:focus {{ border: 2px solid {c['text']}; padding: 3px 12px; }}
             #btnPrimary:disabled {{ background: {c['surface_alt']}; color: {c['disabled']}; border-color: {c['border']}; }}
             #btnWinClose {{ font-size: 24px; padding: 0; }}
             #btnWinClose:hover, #btnDangerAction:hover {{ color: {c['danger']}; background: {c['danger_bg']}; }}
             #btnAction, #btnDangerAction {{ border-color: {c['border']}; }}
             QListWidget {{ border: 0; background: {c['surface']}; outline: none; }}
-            QListWidget::item {{ border-bottom: 1px solid {c['border']}; }}
             QListWidget::item:selected {{ background: transparent; }}
-            #emptyState {{ color: {c['muted']}; font-size: 14px; padding: 20px; }}
+            #emptyIcon {{ background: {c['selection']}; border-radius: 13px; }}
+            #emptyTitle {{ color: {c['text']}; font-size: 16px; font-weight: 600; }}
+            #emptyState {{ color: {c['muted']}; font-size: 13px; padding: 0 8px; }}
             #previewPopup {{ border: 1px solid {c['border']}; background: {c['surface']}; border-radius: 8px; }}
             #previewTitle {{ font-weight: 600; }}
             #previewMeta, #previewEmpty {{ color: {c['muted']}; font-size: 12px; }}

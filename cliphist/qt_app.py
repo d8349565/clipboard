@@ -31,7 +31,8 @@ from .favorites import FavoritesStore
 from .hotkeys import HotkeySpec, parse_hotkey_sequence
 from .models import ClipboardItem
 from .persistence import AsyncSQLiteHistoryStore
-from .settings import AppSettings, default_db_path, load_settings, save_settings
+from .prompts import PromptStore
+from .settings import AppSettings, default_app_dir, default_db_path, load_settings, save_settings
 from .set_clipboard import set_clipboard_item
 from .store import ClipboardHistory
 from .themes import apply_application_theme, normalize_theme
@@ -162,6 +163,7 @@ class ClipHistApp:
 
         self.panel = ClipPanel(
             on_activate=self._activate_item,
+            prompt_store=PromptStore(Path(default_app_dir()) / "prompts.json"),
             on_clear=self._clear_history,
             on_open_settings=self._open_settings,
             get_favorites=self._get_favorites,
@@ -1034,7 +1036,7 @@ class ClipHistApp:
         reply = QMessageBox.question(
             parent,
             "清空历史",
-            "确定要清空全部历史记录吗？收藏的内容不受影响。此操作不可撤销。",
+            "确定要清空全部历史记录吗？收藏和提示词不受影响。此操作不可撤销。",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )

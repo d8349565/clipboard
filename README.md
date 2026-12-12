@@ -13,6 +13,7 @@ ClipHist 是一个 Windows 剪贴板历史管理工具，常驻系统托盘，�
 - **可选直接粘贴**：选择记录后可自动回到原窗口粘贴，`Ctrl+Enter` 始终仅复制
 - **精细清理**：支持单条或多选删除历史，无需清空全部记录
 - **收藏管理**：收藏重要记录，支持拖拽排序和删除
+- **提示词库**：从历史或收藏另存文字，也可以直接新建。支持自定义分类、搜索和置顶，复用时只取正文。
 - **文本编辑**：右键可直接编辑文本记录内容
 - **暂停监听**：可临时暂停剪贴板记录
 - **历史条数**：可配置保留的历史记录数量
@@ -78,8 +79,11 @@ powershell -ExecutionPolicy Bypass -File build_windows.ps1 -Mode onedir
 | 选择上一条 / 下一条 | `↑` / `↓` |
 | 删除选中记录 | `Delete` |
 | 聚焦搜索 | `Ctrl+F` |
-| 最近记录 / 收藏切换 | `Tab` / `Shift+Tab`（兼容 `Ctrl+Tab`） |
-| 收藏 / 取消收藏 | `Alt+F` |
+| 切换最近记录、收藏、提示词 | `Tab` / `Shift+Tab`（兼容 `Ctrl+Tab`） |
+| 直接打开最近记录、收藏、提示词 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
+| 新建 / 编辑提示词 | `Ctrl+N` / 提示词页按 `F2` |
+| 在提示词编辑窗口保存 | `Ctrl+Enter` |
+| 切换收藏状态，在提示词页切换置顶 | `Alt+F` |
 | 打开 / 关闭小窗预览 | 列表中按 `Space` |
 | 临时小窗预览 | `Ctrl` + 悬停（松开关闭） |
 | 按顺序移动控件焦点 | `F6` / `Shift+F6` |
@@ -93,6 +97,13 @@ powershell -ExecutionPolicy Bypass -File build_windows.ps1 -Mode onedir
 3. 双击某条记录，将内容写回剪贴板
 4. 单击选中记录，按需点击「预览」；右键文本记录可编辑；底部主按钮会根据设置显示「复制内容」或「粘贴到原窗口」
 5. 清空历史、使用指南等低频操作位于「···」更多菜单；多选后显示批量操作
+
+### 使用提示词
+
+- 按 `Alt+C` 唤出面板，再按 `Ctrl+3` 打开「提示词」。点击「新建提示词」，填入正文并保存。标题留空时会自动取正文首行的前 36 个字符。
+- 在「最近记录」或「收藏」选中一条文字，点击「存为提示词」即可另存。富文本沿用记录中提取的纯文本。之后编辑或删除提示词不会改变原记录。
+- 编辑时可从下拉框选择分类，或直接输入新分类。点击分类标签后，可用「管理分类」改名或删除分类。删除分类时，里面的提示词会移到「未分类」。
+- 搜索框匹配提示词标题、正文和分类。点击右侧图钉可置顶。按 `Enter` 或双击使用正文，是否直接粘贴由设置决定。在列表按 `Ctrl+Enter` 始终只复制。
 
 ## 设置项
 
@@ -123,8 +134,11 @@ powershell -ExecutionPolicy Bypass -File build_windows.ps1 -Mode onedir
 | ---------- | -------------------------------------- |
 | 配置文件   | `%APPDATA%\ClipHist\config.json`     |
 | 收藏记录   | `%APPDATA%\ClipHist\favorites.json`  |
+| 提示词和分类 | `%APPDATA%\ClipHist\prompts.json` |
 | 历史数据库 | `%APPDATA%\ClipHist\history.sqlite3`（默认，可在设置中自定义） |
 | 运行日志     | `%APPDATA%\ClipHist\cliphist.log`                           |
+
+提示词以明文保存在本机，清空历史和关闭历史持久化均不影响提示词。备份历史数据库时，提示词文件需单独备份。
 
 > 更改数据库位置时，选择已有文件会打开该数据库。选择新位置会迁移当前历史。配置保存成功后，原库会在原目录改名归档，文件名带 `migrated`。清空历史会自动回收数据库占用的磁盘空间。
 
@@ -149,4 +163,4 @@ powershell -ExecutionPolicy Bypass -File build_windows.ps1 -Mode onedir
 
 在托盘菜单点击”退出”。直接关闭面板窗口不会退出后台进程。
 
-类型与收藏图标采用 [Lucide](https://github.com/lucide-icons/lucide)，许可证随资源保存在 `assets/ui/LICENSE.lucide`。
+界面图标采用 [Lucide](https://github.com/lucide-icons/lucide)，许可证随资源保存在 `assets/ui/LICENSE.lucide`。
