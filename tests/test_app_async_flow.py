@@ -190,7 +190,7 @@ def test_auto_paste_only_sends_keys_for_the_selected_clipboard_write(monkeypatch
                 clipboard.sequence += 1
                 clipboard.text = "copied immediately by another application"
 
-    def write_text(_format, text):
+    def write_text(text, _format):
         clipboard.text = text
         clipboard.sequence += 1
         clipboard.written = True
@@ -202,7 +202,8 @@ def test_auto_paste_only_sends_keys_for_the_selected_clipboard_write(monkeypatch
 
     monkeypatch.setattr(clipboard_module, "open_clipboard", open_clipboard)
     monkeypatch.setattr(clipboard_module.win32clipboard, "EmptyClipboard", lambda: None)
-    monkeypatch.setattr(clipboard_module.win32clipboard, "SetClipboardData", write_text)
+    monkeypatch.setattr(clipboard_module.win32clipboard, "SetClipboardText", write_text)
+    monkeypatch.setattr(clipboard_module.win32clipboard, "SetClipboardData", lambda *_: pytest.fail("expected text"))
     monkeypatch.setattr(clipboard_module.win32clipboard, "GetClipboardOwner", lambda: clipboard.owner)
     monkeypatch.setattr(clipboard_module, "get_clipboard_sequence_number", lambda: clipboard.sequence)
     monkeypatch.setattr(qt_app_module, "get_clipboard_sequence_number", lambda: clipboard.sequence)

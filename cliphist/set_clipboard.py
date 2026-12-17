@@ -82,8 +82,12 @@ def set_clipboard_item(
     with open_clipboard(hwnd):
         win32clipboard.EmptyClipboard()
 
-        if item.item_type == "text":
-            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, plain_text)
+        if item.item_type in ("text", "html", "rtf"):
+            # SetClipboardData can interpret a numeric string as a native handle.
+            # Write Unicode text first so it also survives a failed rich-format write.
+            win32clipboard.SetClipboardText(plain_text, win32con.CF_UNICODETEXT)
+            if rich_format and item.raw_bytes:
+                win32clipboard.SetClipboardData(rich_format, item.raw_bytes)
             _set_image_if_any(item)
         elif item.item_type == "files":
             win32clipboard.SetClipboardData(win32con.CF_HDROP, list(item.file_paths or ()))
@@ -92,20 +96,6 @@ def set_clipboard_item(
             if raw_bytes is None:  # guarded by _validate_item; keep API defensive
                 raise ClipboardPayloadError("图片内容不可用，无法写入剪贴板")
             win32clipboard.SetClipboardData(win32con.CF_DIB, raw_bytes)
-        elif item.item_type == "html":
-            # Put a plain-text fallback first so a later format failure still
-            # leaves the clipboard usable.
-            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, plain_text)
-            if item.raw_bytes:
-                assert rich_format is not None
-                win32clipboard.SetClipboardData(rich_format, item.raw_bytes)
-            _set_image_if_any(item)
-        elif item.item_type == "rtf":
-            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, plain_text)
-            if item.raw_bytes:
-                assert rich_format is not None
-                win32clipboard.SetClipboardData(rich_format, item.raw_bytes)
-            _set_image_if_any(item)
 
     if track_sequence and hwnd:
         # Windows can add synthesized formats when the write closes. Reopen to
