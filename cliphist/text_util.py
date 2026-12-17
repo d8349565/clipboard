@@ -1,8 +1,35 @@
-"""Shared text-processing utilities for HTML / RTF clipboard content."""
+"""Shared text-processing utilities for clipboard content."""
 from __future__ import annotations
 
 import html as _html
 import re
+
+SHORT_TEXT_LIMIT = 200
+_RE_LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def trim_plain_text(text: str) -> str:
+    """Strip short or single-line text for reuse, preserving blank and tabular data."""
+    if not text or not (text[0].isspace() or text[-1].isspace()):
+        return text
+    # Check before strip(): a tab at either edge can mean an empty cell.
+    if "\t" in text or "|" in text:
+        return text
+    trimmed = text.strip()
+    if not trimmed:
+        return text
+    if _RE_LINE_BREAK.search(trimmed):
+        if len(trimmed) > SHORT_TEXT_LIMIT:
+            return text
+        rows = [row for row in trimmed.splitlines() if row.strip()]
+        if any(all(sep in row for row in rows) for sep in (",", ";")):
+            return text
+    elif "," in trimmed or ";" in trimmed:
+        # Treat compact pairs like "商品,数量" as columns, but allow "Hello, world".
+        if re.search(r"\S[,;]\S", trimmed) or any(trimmed.count(sep) >= 2 for sep in (",", ";")):
+            return text
+    return trimmed
+
 
 _RE_HTML_SCRIPT_STYLE = re.compile(
     r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL

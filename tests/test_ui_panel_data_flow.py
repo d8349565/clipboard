@@ -11,7 +11,10 @@ from PySide6.QtWidgets import QApplication, QListWidgetItem, QMessageBox
 
 from cliphist.models import ClipboardItem
 from cliphist.ui_panel import (
+    FAVORITES,
+    HISTORY,
     MIME_FAV_REORDER,
+    PROMPTS,
     ROLE_FAV_ID,
     ROLE_ITEM,
     ClipPanel,
@@ -206,6 +209,26 @@ def test_favorite_list_drop_reorders_with_mouse_drag_mime() -> None:
         app.processEvents()
 
 
+def test_reopen_restores_last_clipboard_tab_and_clears_filters() -> None:
+    app = QApplication.instance() or QApplication([])
+    panel = ClipPanel(on_activate=lambda *_: None)
+    try:
+        panel._show_near_cursor()
+        assert panel._tabs.currentIndex() == HISTORY
+        for tab, expected in ((FAVORITES, FAVORITES), (PROMPTS, FAVORITES), (HISTORY, HISTORY)):
+            panel._set_category("text")
+            panel._navigation.setCurrentIndex(tab)
+            panel._search.setText("query")
+            panel.hide()
+            panel._show_near_cursor()
+            assert panel._tabs.currentIndex() == panel._navigation.currentIndex() == expected
+            assert not panel._search.text() and panel._active_category == "all"
+    finally:
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
+
+
 def test_successful_favorite_file_drop_keeps_favorites_open(monkeypatch) -> None:
     app = QApplication.instance() or QApplication([])
     item = ClipboardItem(datetime.now(timezone.utc), "files", file_paths=("C:/source.txt",)).prepared()
@@ -239,7 +262,7 @@ def test_successful_favorite_file_drop_keeps_favorites_open(monkeypatch) -> None
         panel.set_data([], [("fav-0", item)])
         panel._show_near_cursor()
         app.processEvents()
-        panel._navigation.setCurrentIndex(1)
+        panel._navigation.setCurrentIndex(FAVORITES)
         panel._list_fav.setCurrentRow(0)
         panel._poll_external_focus()
 
@@ -247,9 +270,9 @@ def test_successful_favorite_file_drop_keeps_favorites_open(monkeypatch) -> None
         panel._poll_external_focus()
 
         assert panel.isVisible()
-        assert panel._tabs.currentIndex() == panel._navigation.currentIndex() == 1
+        assert panel._tabs.currentIndex() == panel._navigation.currentIndex() == FAVORITES
         panel._show_near_cursor()
-        assert panel._tabs.currentIndex() == panel._navigation.currentIndex() == 1
+        assert panel._tabs.currentIndex() == panel._navigation.currentIndex() == FAVORITES
 
         # A later outside click should still close the panel.
         outside = panel.frameGeometry().bottomRight() + QPoint(10, 10)
@@ -259,7 +282,7 @@ def test_successful_favorite_file_drop_keeps_favorites_open(monkeypatch) -> None
         panel._poll_external_focus()
         assert not panel.isVisible()
         panel._show_near_cursor()
-        assert panel._tabs.currentIndex() == 0
+        assert panel._tabs.currentIndex() == panel._navigation.currentIndex() == FAVORITES
     finally:
         panel.close()
         panel.deleteLater()
@@ -268,7 +291,7 @@ def test_successful_favorite_file_drop_keeps_favorites_open(monkeypatch) -> None
 
 def test_fav_drag_carries_payload_and_reorder_marker(monkeypatch) -> None:
     app = QApplication.instance() or QApplication([])
-    item = ClipboardItem(datetime.now(timezone.utc), "text", text="payload").prepared()
+    item = ClipboardItem(datetime.now(timezone.utc), "text", text="  payload\r\n").prepared()
     dragged: list[QMimeData] = []
 
     class FakeDrag:
@@ -291,10 +314,10 @@ def test_fav_drag_carries_payload_and_reorder_marker(monkeypatch) -> None:
     monkeypatch.setattr("cliphist.ui_panel.QDrag", FakeDrag)
     try:
         widget.startDrag(Qt.CopyAction)
-        assert len(dragged) == 1
-        mime = dragged[0]
-        assert mime.text() == "payload"
-        assert bytes(mime.data(MIME_FAV_REORDER)) == b"fav-7"
+        widget.trim_text_edges = True
+        widget.startDrag(Qt.CopyAction)
+        assert [mime.text() for mime in dragged] == ["  payload\r\n", "payload"]
+        assert all(bytes(mime.data(MIME_FAV_REORDER)) == b"fav-7" for mime in dragged)
     finally:
         widget.deleteLater()
         app.processEvents()

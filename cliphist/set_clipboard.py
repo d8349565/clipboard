@@ -11,6 +11,7 @@ from .clipboard_util import clipboard_is_owned_by, get_clipboard_sequence_number
 from .models import ClipboardItem, MAX_IMAGE_BYTES, MAX_RICH_RAW_BYTES
 from .text_util import html_fragment_preview as _extract_html_fragment_preview
 from .text_util import rtf_to_plain_text as _rtf_preview
+from .text_util import trim_plain_text
 
 
 HTML_FORMAT_NAME = "HTML Format"
@@ -56,21 +57,20 @@ def set_clipboard_item(
     hwnd: int | None = None,
     *,
     track_sequence: bool = False,
+    trim_text_edges: bool = False,
 ) -> int | None:
     """Write an item and optionally return its final clipboard sequence."""
     # Validate before opening and, especially, before EmptyClipboard(). A
     # failed lazy blob load must not erase the user's current clipboard.
     _validate_item(item)
 
-    plain_text: str | None = None
-    if item.item_type == "html":
-        plain_text = item.text or ""
-        if item.raw_bytes:
-            plain_text = _extract_html_fragment_preview(item.raw_bytes, max_len=65536) or plain_text
-    elif item.item_type == "rtf":
-        plain_text = item.text or ""
-        if item.raw_bytes:
-            plain_text = _rtf_preview(item.raw_bytes, max_len=65536) or plain_text
+    plain_text = item.text or ""
+    if item.item_type == "text" and trim_text_edges:
+        plain_text = trim_plain_text(plain_text)
+    elif item.item_type == "html" and item.raw_bytes:
+        plain_text = _extract_html_fragment_preview(item.raw_bytes, max_len=65536) or plain_text
+    elif item.item_type == "rtf" and item.raw_bytes:
+        plain_text = _rtf_preview(item.raw_bytes, max_len=65536) or plain_text
     rich_format: int | None = None
     if item.item_type == "html":
         rich_format = win32clipboard.RegisterClipboardFormat(HTML_FORMAT_NAME)
@@ -83,7 +83,7 @@ def set_clipboard_item(
         win32clipboard.EmptyClipboard()
 
         if item.item_type == "text":
-            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, item.text or "")
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, plain_text)
             _set_image_if_any(item)
         elif item.item_type == "files":
             win32clipboard.SetClipboardData(win32con.CF_HDROP, list(item.file_paths or ()))
@@ -95,13 +95,13 @@ def set_clipboard_item(
         elif item.item_type == "html":
             # Put a plain-text fallback first so a later format failure still
             # leaves the clipboard usable.
-            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, plain_text or "")
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, plain_text)
             if item.raw_bytes:
                 assert rich_format is not None
                 win32clipboard.SetClipboardData(rich_format, item.raw_bytes)
             _set_image_if_any(item)
         elif item.item_type == "rtf":
-            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, plain_text or "")
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, plain_text)
             if item.raw_bytes:
                 assert rich_format is not None
                 win32clipboard.SetClipboardData(rich_format, item.raw_bytes)

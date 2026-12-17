@@ -13,6 +13,7 @@ import cliphist.set_clipboard as set_clipboard
 import cliphist.win_listener as win_listener
 from cliphist.clipboard_util import open_clipboard
 from cliphist.models import ClipboardItem
+from cliphist.text_util import SHORT_TEXT_LIMIT, trim_plain_text
 
 
 def _image(payload: bytes) -> ClipboardItem:
@@ -153,6 +154,45 @@ def test_open_clipboard_does_not_sleep_after_final_failed_attempt(monkeypatch) -
     assert open_clipboard_mock.call_count == 3
     assert sleeps == [0.01, 0.01]
     close_clipboard_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("source, expected", [
+    (" \r\n  编号  123 \n", "编号  123"),
+    ("  Hello, world! \r\n", "Hello, world!"),
+    ("\u3000第一行\r\n  第二行\u2029", "第一行\r\n  第二行"),
+    ("  " + "a" * 1000 + "\n", "a" * 1000),
+    ("\n " + "a" * (SHORT_TEXT_LIMIT - 2) + "\nb ", "a" * (SHORT_TEXT_LIMIT - 2) + "\nb"),
+])
+def test_trim_only_outer_whitespace(source, expected):
+    assert trim_plain_text(source) == expected
+
+
+@pytest.mark.parametrize("source", [
+    "", " \r\n ", "\t库存\r\n", "名称\t数量\r\n", "名称\t\r\n",
+    " 商品,数量\r\n苹果,3\r\n", " 1,2,3\n", " 苹果,3\r\n", " 名称;数量\n", " | 名称 | 数量 |\n",
+    " " + "a" * (SHORT_TEXT_LIMIT - 1) + "\nb ",
+])
+def test_trim_preserves_whitespace_tables_and_long_multiline_text(source):
+    assert trim_plain_text(source) == source
+
+
+def test_trim_is_opt_in_and_does_not_modify_original_or_rich_text(monkeypatch):
+    write = Mock()
+    monkeypatch.setattr(set_clipboard, "open_clipboard", lambda hwnd: nullcontext())
+    monkeypatch.setattr(win32clipboard, "EmptyClipboard", Mock())
+    monkeypatch.setattr(win32clipboard, "SetClipboardData", write)
+    monkeypatch.setattr(win32clipboard, "RegisterClipboardFormat", lambda _: 1234)
+    source = "  value \r\n"
+    item = ClipboardItem(ClipboardItem.now_utc(), "text", text=source).prepared()
+    set_clipboard.set_clipboard_item(item)
+    write.assert_called_with(win32con.CF_UNICODETEXT, source)
+    set_clipboard.set_clipboard_item(item, trim_text_edges=True)
+    write.assert_called_with(win32con.CF_UNICODETEXT, "value")
+    assert item.text == source
+    for kind in ("html", "rtf"):
+        rich = ClipboardItem(item.created_at, kind, text=source)
+        set_clipboard.set_clipboard_item(rich, trim_text_edges=True)
+        write.assert_called_with(win32con.CF_UNICODETEXT, source)
 
 
 def test_set_image_rejects_missing_blob_before_emptying_clipboard(monkeypatch) -> None:

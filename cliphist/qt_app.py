@@ -180,6 +180,7 @@ class ClipHistApp:
         )
         self.panel.set_theme(self._theme_mode)
         self.panel.set_auto_paste(self.settings.auto_paste)
+        self.panel.set_trim_text_edges(self.settings.trim_text_edges)
         self.panel.apply_configured_size(self.settings.panel_width, self.settings.panel_height)
         self.qt_app.styleHints().colorSchemeChanged.connect(self._on_system_theme_changed)
         try:
@@ -627,6 +628,7 @@ class ClipHistApp:
             future = self._clipboard_executor.submit(
                 set_clipboard_item, item, hwnd=self.listener.hwnd,
                 track_sequence=bool(activation.should_paste and activation.target),
+                trim_text_edges=self.settings.trim_text_edges,
             )
 
             def _written(done: Future) -> None:
@@ -1380,6 +1382,7 @@ class ClipHistApp:
         panel_height: int = 620,
         db_path: str = "",
         theme: str | None = None,
+        trim_text_edges: bool | None = None,
     ) -> tuple[bool, str | None]:
         max_items = max(1, int(max_items))
         panel_width = max(400, min(int(panel_width), 1600))
@@ -1450,9 +1453,11 @@ class ClipHistApp:
             panel_height=panel_height,
             db_path=new_db_path,
             theme=normalize_theme(self.settings.theme if theme is None else theme),
+            trim_text_edges=self.settings.trim_text_edges if trim_text_edges is None else trim_text_edges,
         )
         self._apply_theme(self.settings.theme)
         self.panel.set_auto_paste(self.settings.auto_paste)
+        self.panel.set_trim_text_edges(self.settings.trim_text_edges)
         self._sync_panel_data()
         try:
             self._save_current_settings()

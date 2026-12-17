@@ -27,6 +27,7 @@ class AppSettings:
     panel_width: int = 640
     panel_height: int = 620
     theme: str = "system"
+    trim_text_edges: bool = False
 
 
 def default_app_dir() -> str:
@@ -75,6 +76,7 @@ def load_settings() -> AppSettings:
         panel_width=panel_width,
         panel_height=panel_height,
         theme=normalize_theme(data.get("theme", "system")),
+        trim_text_edges=data.get("trim_text_edges") is True,
     )
 
 

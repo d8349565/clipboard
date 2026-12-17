@@ -10,6 +10,7 @@ import cliphist.qt_app as qt_app_module
 import cliphist.set_clipboard as clipboard_module
 from cliphist.models import ClipboardItem
 from cliphist.qt_app import ClipHistApp, _Activation, _BlobResult, _ClipboardWriteResult
+from cliphist.settings import AppSettings
 from cliphist.store import ClipboardHistory
 
 
@@ -77,7 +78,7 @@ def test_clipboard_write_returns_before_worker_finishes_and_recovers_on_failure(
     app._clipboard_executor = SimpleNamespace(submit=lambda *args, **kwargs: (submitted.append(args), future)[1])
     app._bridge = SimpleNamespace(event=SimpleNamespace(emit=emitted.append))
     app._notify_error = lambda *args: errors.append(args)
-    app.settings = SimpleNamespace(auto_paste=True)
+    app.settings = AppSettings(auto_paste=True)
     app.listener = SimpleNamespace(hwnd=123)
     app._previous_foreground_hwnd = 456
     item = ClipboardItem(ClipboardItem.now_utc(), "text", text="hello")
@@ -101,7 +102,7 @@ def test_copy_only_supersedes_an_older_image_that_is_still_loading():
     )
     app._bridge = SimpleNamespace(event=SimpleNamespace(emit=emitted.append))
     app._clipboard_write_pending = False
-    app.settings = SimpleNamespace(auto_paste=True)
+    app.settings = AppSettings(auto_paste=True)
     app.listener = SimpleNamespace(hwnd=123)
     app._previous_foreground_hwnd = 456
     image = ClipboardItem(ClipboardItem.now_utc(), "image", db_id=1, raw_size=3)
@@ -138,7 +139,7 @@ def test_copying_an_edited_record_does_not_reuse_old_text_from_the_blob_cache():
 
     edited = replace(original, text="after edit", _fingerprint=None, _search_index=None).prepared()
     assert app.history.edit_item(original, edited, from_favorites=False) is not None
-    app.settings = SimpleNamespace(auto_paste=False)
+    app.settings = AppSettings(auto_paste=False)
     app._previous_foreground_hwnd = None
     app._clipboard_write_pending = False
     app._clipboard_executor = SimpleNamespace(submit=lambda _fn, item, **_: (written.append(item), Future())[1])
@@ -216,10 +217,10 @@ def test_auto_paste_only_sends_keys_for_the_selected_clipboard_write(monkeypatch
     app._clipboard_executor = SimpleNamespace(submit=submit)
     app._bridge = SimpleNamespace(event=SimpleNamespace(emit=events.append))
     app._notify_error = lambda *args: errors.append(args)
-    app.settings = SimpleNamespace(auto_paste=True)
+    app.settings = AppSettings(auto_paste=True, trim_text_edges=True)
     app.listener = SimpleNamespace(hwnd=123)
     app._previous_foreground_hwnd = 456
-    app._activate_item(ClipboardItem(ClipboardItem.now_utc(), "text", text="selected record"))
+    app._activate_item(ClipboardItem(ClipboardItem.now_utc(), "text", text="\r\n selected record  \n"))
     if change != "copy at close":
         assert clipboard.text == "selected record"
     app._handle_event(events.pop(0))

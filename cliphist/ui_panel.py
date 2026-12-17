@@ -70,6 +70,7 @@ from .text_util import (
     extract_html_fragment,
     html_to_plain_text,
     rtf_to_plain_text,
+    trim_plain_text,
 )
 
 ROLE_ITEM = int(Qt.UserRole)
@@ -387,6 +388,7 @@ class _ClipListWidget(QListWidget):
         self._load_blobs = load_blobs
         self._on_reorder = on_reorder
         self._can_reorder = can_reorder
+        self.trim_text_edges = False
         self._image_drag_store = image_drag_store or ImageDragStore(self)
         self._pending_drag: tuple[ClipboardItem, ClipboardItem] | None = None
         self._drag_retry = QTimer(self)
@@ -566,7 +568,10 @@ class _ClipListWidget(QListWidget):
             if preview is not None:
                 mime.setImageData(preview.image)
         elif it.item_type in ("text", "html", "rtf"):
-            mime.setText(it.text or "")
+            text = it.text or ""
+            if self.trim_text_edges and it.item_type == "text":
+                text = trim_plain_text(text)
+            mime.setText(text)
         else:
             self._start_reorder_drag(reorder_id)
             return
@@ -1217,6 +1222,7 @@ class ClipPanel(QWidget):
         self._row_text_cache: dict[tuple, tuple[str, str]] = {}
         self._search_cache: dict[tuple, str] = {}
         self._pages = [0, 0, 0]
+        self._last_clipboard_tab = HISTORY
         self._paused = False
         self._drag_pos: QPoint | None = None
         self._preview_open = False
@@ -1850,7 +1856,7 @@ class ClipPanel(QWidget):
             self._active_category = "all"
             self._sync_more_types()
             self._categories.reset_filter()
-            self._show_filtered_tab(HISTORY, reset_selection=True)
+            self._show_filtered_tab(self._last_clipboard_tab, reset_selection=True)
 
         cursor_pos = QCursor.pos()
         screen = QGuiApplication.screenAt(cursor_pos) or QGuiApplication.primaryScreen()
@@ -3028,7 +3034,9 @@ class ClipPanel(QWidget):
         self._sync_tab_controls()
         self._apply_filter(reset_selection=reset_selection)
 
-    def _on_tab_changed(self) -> None:
+    def _on_tab_changed(self, index: int) -> None:
+        if index in (HISTORY, FAVORITES):
+            self._last_clipboard_tab = index
         self._sync_tab_controls()
         if self._filter_timer.isActive():
             self._filter_timer.stop()
@@ -3250,6 +3258,10 @@ class ClipPanel(QWidget):
         self._search.setPlaceholderText(("搜索复制过的内容", "搜索收藏", "搜索标题、正文或分类")[tab])
         self._search.setAccessibleName(self._search.placeholderText())
         self.set_auto_paste(self._auto_paste)
+
+    def set_trim_text_edges(self, enabled: bool) -> None:
+        for widget in self._lists:
+            widget.trim_text_edges = enabled
 
     def set_auto_paste(self, enabled: bool) -> None:
         self._auto_paste = bool(enabled)

@@ -27,11 +27,12 @@ from PySide6.QtWidgets import (
 )
 
 from .settings import AppSettings, MAX_ITEMS_LIMIT, default_db_path
+from .text_util import SHORT_TEXT_LIMIT
 from .themes import THEME_NAMES, dialog_styles, theme_colors
 from .ui_icons import control_icon, type_icon
 
 
-ApplySettings = Callable[[str, str, int, bool, bool, bool, int, int, str, str], tuple[bool, str | None]]
+ApplySettings = Callable[[str, str, int, bool, bool, bool, int, int, str, str, bool], tuple[bool, str | None]]
 BackupDatabase = Callable[[str], tuple[bool, str | None]]
 DatabaseSummary = Callable[[str], str]
 
@@ -118,6 +119,7 @@ class SettingsDialog(QDialog):
         self._max_items = QSpinBox(card)
         self._persist = QCheckBox("启用 SQLite 持久化历史", card)
         self._auto_paste = QCheckBox("回车或双击时，直接粘贴到原窗口", card)
+        self._trim_text_edges = QCheckBox("自动去掉文本首尾的空格和换行", card)
         self._autostart = QCheckBox("开机时自动启动 ClipHist", card)
         self._panel_width = QSpinBox(card)
         self._panel_height = QSpinBox(card)
@@ -128,6 +130,7 @@ class SettingsDialog(QDialog):
         self._max_items.setValue(settings.max_items)
         self._persist.setChecked(settings.persist_enabled)
         self._auto_paste.setChecked(settings.auto_paste)
+        self._trim_text_edges.setChecked(settings.trim_text_edges)
         self._autostart.setChecked(settings.autostart_enabled)
         self._panel_width.setRange(400, 1600)
         self._panel_width.setSingleStep(20)
@@ -226,7 +229,7 @@ class SettingsDialog(QDialog):
         content.setObjectName("settingsContent")
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 2, 6, 4)
-        content_layout.setSpacing(10)
+        content_layout.setSpacing(8)
         self._section_icons = []
 
         def section(title: str, icon: str) -> None:
@@ -269,6 +272,13 @@ class SettingsDialog(QDialog):
         content_layout.addSpacing(4)
         section("使用偏好", "settings")
         content_layout.addWidget(self._auto_paste)
+        content_layout.addWidget(self._trim_text_edges)
+        trim_hint = QLabel(f"复制、粘贴或拖出时生效。仅处理单行或 {SHORT_TEXT_LIMIT} 字以内的纯文本，跳过表格。", content)
+        trim_hint.setObjectName("settingsHint")
+        trim_hint.setWordWrap(True)
+        trim_hint.setIndent(28)
+        self._trim_text_edges.setAccessibleDescription(trim_hint.text())
+        content_layout.addWidget(trim_hint)
         content_layout.addWidget(self._autostart)
         content_layout.addWidget(self._btn_advanced, 0, Qt.AlignLeft)
         content_layout.addWidget(self._advanced)
@@ -415,6 +425,7 @@ class SettingsDialog(QDialog):
         self._max_items.setValue(1000)
         self._persist.setChecked(True)
         self._auto_paste.setChecked(False)
+        self._trim_text_edges.setChecked(False)
         self._autostart.setChecked(False)
         self._panel_width.setValue(640)
         self._panel_height.setValue(620)
@@ -439,6 +450,7 @@ class SettingsDialog(QDialog):
             int(self._panel_height.value()),
             self._db_path.text().strip(),
             self._theme.currentData(),
+            self._trim_text_edges.isChecked(),
         )
         if not ok:
             QMessageBox.warning(self, "设置", msg or "保存失败")

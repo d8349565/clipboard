@@ -609,6 +609,25 @@ def test_switching_back_to_default_after_migration_keeps_new_history(settings_ho
     assert load_settings().db_path is None
 
 
+def test_trim_preference_can_be_saved_reopened_and_reset(settings_host):
+    host = settings_host
+    for enabled in (True, False):
+        dialog = SettingsDialog(load_settings(), host._apply_settings)
+        try:
+            assert dialog._trim_text_edges.isChecked() is not enabled
+            if enabled:
+                dialog._trim_text_edges.setChecked(True)
+            else:
+                dialog._reset_defaults()
+            dialog._on_ok()
+            assert dialog.result() == SettingsDialog.Accepted
+            assert load_settings().trim_text_edges is enabled
+            assert host.settings.trim_text_edges is enabled
+            assert all(view.trim_text_edges is enabled for view in host.panel._lists)
+        finally:
+            dialog.deleteLater()
+
+
 def test_interrupted_config_write_preserves_the_last_saved_settings(settings_host, monkeypatch):
     original = AppSettings(theme="blue", hotkey_show_panel="Ctrl+PgUp")
     settings_module.save_settings(original)
