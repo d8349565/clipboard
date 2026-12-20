@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import win32con
+import pytest
+
+win32con = pytest.importorskip("win32con")
 from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt
 from PySide6.QtGui import QCursor, QDropEvent, QInputMethodEvent
 from PySide6.QtTest import QTest

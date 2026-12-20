@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -231,7 +232,8 @@ def test_reopen_restores_last_clipboard_tab_and_clears_filters() -> None:
 
 def test_successful_favorite_file_drop_keeps_favorites_open(monkeypatch) -> None:
     app = QApplication.instance() or QApplication([])
-    item = ClipboardItem(datetime.now(timezone.utc), "files", file_paths=("C:/source.txt",)).prepared()
+    source = "C:/source.txt" if sys.platform == "win32" else "/tmp/source.txt"
+    item = ClipboardItem(datetime.now(timezone.utc), "files", file_paths=(source,)).prepared()
     panel = ClipPanel(on_activate=lambda *_: None)
     foreground = os.getpid()
     mouse_down = False
@@ -241,7 +243,7 @@ def test_successful_favorite_file_drop_keeps_favorites_open(monkeypatch) -> None
             assert source is panel._list_fav
 
         def setMimeData(self, mime):
-            assert [url.toLocalFile() for url in mime.urls()] == ["C:/source.txt"]
+            assert [url.toLocalFile() for url in mime.urls()] == [source]
 
         def exec(self, actions):
             nonlocal foreground

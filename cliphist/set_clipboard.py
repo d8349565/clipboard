@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import logging
+import sys
 
 log = logging.getLogger(__name__)
-
-import win32clipboard
-import win32con
 
 from .clipboard_util import clipboard_is_owned_by, get_clipboard_sequence_number, open_clipboard
 from .models import ClipboardItem, MAX_IMAGE_BYTES, MAX_RICH_RAW_BYTES
@@ -46,10 +44,25 @@ def _validate_item(item: ClipboardItem) -> None:
             )
 
 
-def _set_image_if_any(item: ClipboardItem) -> None:
-    if not item.image_bytes:
-        return
-    win32clipboard.SetClipboardData(win32con.CF_DIB, item.image_bytes)
+def _plain_text_for_item(item: ClipboardItem, trim_text_edges: bool) -> str:
+    plain_text = item.text or ""
+    if item.item_type == "text" and trim_text_edges:
+        return trim_plain_text(plain_text)
+    if item.item_type == "html" and item.raw_bytes:
+        return _extract_html_fragment_preview(item.raw_bytes, max_len=65536) or plain_text
+    if item.item_type == "rtf" and item.raw_bytes:
+        return _rtf_preview(item.raw_bytes, max_len=65536) or plain_text
+    return plain_text
+
+
+if sys.platform != "darwin":
+    import win32clipboard
+    import win32con
+
+    def _set_image_if_any(item: ClipboardItem) -> None:
+        if not item.image_bytes:
+            return
+        win32clipboard.SetClipboardData(win32con.CF_DIB, item.image_bytes)
 
 
 def set_clipboard_item(
@@ -63,14 +76,21 @@ def set_clipboard_item(
     # Validate before opening and, especially, before EmptyClipboard(). A
     # failed lazy blob load must not erase the user's current clipboard.
     _validate_item(item)
+    plain_text = _plain_text_for_item(item, trim_text_edges)
 
-    plain_text = item.text or ""
-    if item.item_type == "text" and trim_text_edges:
-        plain_text = trim_plain_text(plain_text)
-    elif item.item_type == "html" and item.raw_bytes:
-        plain_text = _extract_html_fragment_preview(item.raw_bytes, max_len=65536) or plain_text
-    elif item.item_type == "rtf" and item.raw_bytes:
-        plain_text = _rtf_preview(item.raw_bytes, max_len=65536) or plain_text
+    if sys.platform == "darwin":
+        from .mac_clipboard import write_clipboard_item
+
+        try:
+            sequence = write_clipboard_item(item, plain_text)
+        except ClipboardPayloadError:
+            raise
+        except Exception as exc:
+            raise ClipboardPayloadError(str(exc)) from exc
+        if track_sequence:
+            return sequence
+        return None
+
     rich_format: int | None = None
     if item.item_type == "html":
         rich_format = win32clipboard.RegisterClipboardFormat(HTML_FORMAT_NAME)

@@ -1,3 +1,4 @@
+import sys
 import threading
 import time
 from pathlib import Path
@@ -33,7 +34,12 @@ def _wait(app, predicate):
 @pytest.mark.parametrize("selection", ["files", "images", "mixed"])
 def test_drag_from_selected_row_copies_all_selected_files_and_images(monkeypatch, selection):
     app = QApplication.instance() or QApplication([])
-    file_records = [] if selection == "images" else [("C:/first.txt", "C:/second.txt"), ("C:/second.txt", "C:/third.txt")]
+    first, second, third = (
+        ("C:/first.txt", "C:/second.txt", "C:/third.txt")
+        if sys.platform == "win32"
+        else ("/tmp/first.txt", "/tmp/second.txt", "/tmp/third.txt")
+    )
+    file_records = [] if selection == "images" else [(first, second), (second, third)]
     items = [
         ClipboardItem(ClipboardItem.now_utc(), "files", file_paths=paths).prepared()
         for paths in file_records
@@ -81,7 +87,7 @@ def test_drag_from_selected_row_copies_all_selected_files_and_images(monkeypatch
         assert actions == Qt.CopyAction
         assert not mime.hasImage()
         paths = [url.toLocalFile() for url in mime.urls()]
-        file_paths = ["C:/first.txt", "C:/second.txt", "C:/third.txt"] if file_records else []
+        file_paths = [first, second, third] if file_records else []
         assert paths[:len(file_paths)] == file_paths
         assert [QImage(path).pixel(0, 0) for path in paths[len(file_paths):]] == colors
     finally:

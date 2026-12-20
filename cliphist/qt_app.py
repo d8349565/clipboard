@@ -1,11 +1,12 @@
 ﻿from __future__ import annotations
 
-import ctypes
 import logging
 import os
 import shutil
+import socket
 import sqlite3
 import sys
+import threading
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -13,10 +14,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
-
-import win32api
-import win32con
-import win32gui
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +24,18 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QStyle, QSystemT
 from .autostart import is_autostart_enabled, set_autostart_enabled
 from .capture import OversizedClipboardNotice
 from .clipboard_util import get_clipboard_sequence_number
+from .desktop import (
+    activate_token,
+    focus_panel_window,
+    foreground_token,
+    modifiers_are_down,
+    open_path,
+    paste_shortcut_label,
+    release_paste_shortcut,
+    send_paste_shortcut,
+    token_is_foreground,
+    window_is_valid,
+)
 from .favorites import FavoritesStore
 from .hotkeys import HotkeySpec, parse_hotkey_sequence
 from .models import ClipboardItem
@@ -38,7 +47,7 @@ from .store import ClipboardHistory
 from .themes import apply_application_theme, normalize_theme
 from .ui_panel import ClipPanel
 from .ui_settings import SettingsDialog
-from .win_listener import ClipboardListener, HotkeyEvent, ShowPanelEvent
+from .listener import ClipboardListener, HotkeyEvent, ShowPanelEvent
 
 
 HOTKEY_TOGGLE_PANEL = 1
@@ -199,6 +208,7 @@ class ClipHistApp:
         self.listener.start()
         if not self.listener.wait_ready(2.0):
             raise RuntimeError("clipboard listener not ready")
+        self._start_instance_server()
 
         self._register_hotkeys_with_fallback()
 
@@ -206,6 +216,64 @@ class ClipHistApp:
             self._start_persistence_async()
         self._sync_ui_state()
         QTimer.singleShot(50, self._prewarm_panel)
+
+    def _start_instance_server(self) -> None:
+        self._instance_server = None
+        self._instance_thread = None
+        if sys.platform != "darwin":
+            return
+        sock_path = os.path.join(default_app_dir(), "cliphist.sock")
+        try:
+            os.makedirs(default_app_dir(), exist_ok=True)
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(sock_path)
+            server.listen(4)
+            server.settimeout(0.4)
+            self._instance_server = server
+        except Exception:
+            log.debug("启动单实例套接字失败", exc_info=True)
+            return
+
+        def _serve() -> None:
+            while not self._closing and self._instance_server is not None:
+                try:
+                    conn, _ = self._instance_server.accept()
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+                try:
+                    payload = conn.recv(16)
+                    if payload.startswith(b"SHOW"):
+                        self._bridge.event.emit(ShowPanelEvent())
+                except Exception:
+                    log.debug("处理二次启动请求失败", exc_info=True)
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        self._instance_thread = threading.Thread(target=_serve, name="ClipHistInstance", daemon=True)
+        self._instance_thread.start()
+
+    def _stop_instance_server(self) -> None:
+        server = getattr(self, "_instance_server", None)
+        self._instance_server = None
+        if server is not None:
+            try:
+                server.close()
+            except Exception:
+                pass
+        if sys.platform == "darwin":
+            sock_path = os.path.join(default_app_dir(), "cliphist.sock")
+            try:
+                if os.path.exists(sock_path):
+                    os.unlink(sock_path)
+            except Exception:
+                pass
 
     def _prewarm_panel(self) -> None:
         if self._closing:
@@ -215,13 +283,18 @@ class ClipHistApp:
 
     def _default_icon(self) -> QIcon:
         # 优先使用自定义图标
-        icon_candidates = [
-            os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "icon.ico"),
-            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "icon.ico"),
+        icon_names = ("icon.png", "icon.ico") if sys.platform == "darwin" else ("icon.ico", "icon.png")
+        roots = [
+            os.path.dirname(os.path.dirname(__file__)),
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         ]
-        # PyInstaller 打包后的路径
         if getattr(sys, "_MEIPASS", None):
-            icon_candidates.insert(0, os.path.join(sys._MEIPASS, "assets", "icon.ico"))
+            roots.insert(0, sys._MEIPASS)
+        icon_candidates = [
+            os.path.join(root, "assets", name)
+            for root in roots
+            for name in icon_names
+        ]
         for p in icon_candidates:
             if os.path.isfile(p):
                 return QIcon(p)
@@ -285,45 +358,17 @@ class ClipHistApp:
 
     def _record_previous_foreground(self) -> None:
         try:
-            hwnd = int(win32gui.GetForegroundWindow() or 0)
-            panel_hwnd = int(self.panel.winId()) if self.panel.isVisible() else 0
-            if hwnd and hwnd == panel_hwnd:
-                return
-            window_class = win32gui.GetClassName(hwnd) if hwnd else ""
-            if window_class in {"Shell_TrayWnd", "NotifyIconOverflowWindow"}:
-                hwnd = 0
-            self._previous_foreground_hwnd = hwnd or None
+            token = foreground_token()
+            if os.name == "nt" and self.panel.isVisible():
+                panel_hwnd = int(self.panel.winId())
+                if token and token == panel_hwnd:
+                    return
+            self._previous_foreground_hwnd = token
         except Exception:
             self._previous_foreground_hwnd = None
 
     def _focus_panel_window(self) -> None:
-        try:
-            hwnd = int(self.panel.winId())
-            if not hwnd:
-                return
-            if os.name == "nt":
-                user32 = ctypes.WinDLL("user32", use_last_error=True)
-                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-                fg = user32.GetForegroundWindow()
-                if fg and int(fg) != hwnd:
-                    fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(int(fg)), None) or 0)
-                    cur_tid = int(kernel32.GetCurrentThreadId() or 0)
-                    if fg_tid and fg_tid != cur_tid:
-                        attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
-                        try:
-                            user32.BringWindowToTop(ctypes.c_void_p(hwnd))
-                            user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
-                            user32.SetActiveWindow(ctypes.c_void_p(hwnd))
-                        finally:
-                            if attached:
-                                user32.AttachThreadInput(fg_tid, cur_tid, False)
-                        return
-                user32.BringWindowToTop(ctypes.c_void_p(hwnd))
-                user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
-                return
-            win32gui.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
+        focus_panel_window(self.panel)
 
     def _open_panel_from_tray(self) -> None:
         if self.panel.isVisible():
@@ -463,7 +508,7 @@ class ClipHistApp:
         folder = os.path.dirname(os.path.abspath(db_path))
         try:
             os.makedirs(folder, exist_ok=True)
-            os.startfile(folder)  # type: ignore[attr-defined]
+            open_path(folder)
         except Exception as exc:
             QMessageBox.warning(self.panel if self.panel.isVisible() else None, "打开目录", str(exc))
 
@@ -491,7 +536,7 @@ class ClipHistApp:
                     try:
                         self.tray.showMessage(
                             "ClipHist",
-                            "内容已复制，未检测到原窗口，请手动按 Ctrl+V。",
+                            f"内容已复制，未检测到原窗口，请手动按 {paste_shortcut_label()}。",
                             QSystemTrayIcon.Information,
                             3000,
                         )
@@ -660,53 +705,33 @@ class ClipHistApp:
         if not self._paste_clipboard_matches(result.sequence):
             return
         try:
-            if not win32gui.IsWindow(hwnd):
+            if not window_is_valid(hwnd):
                 return
-            win32gui.SetForegroundWindow(hwnd)
+            activate_token(hwnd)
             QTimer.singleShot(60, lambda: self._send_paste_keys(result))
         except Exception as exc:
-            self._notify_error("自动粘贴失败", f"内容已复制，可手动按 Ctrl+V。{exc}")
+            self._notify_error("自动粘贴失败", f"内容已复制，可手动按 {paste_shortcut_label()}。{exc}")
 
     def _send_paste_keys(self, result: _ClipboardWriteResult, attempt: int = 0) -> None:
         activation = result.activation
         hwnd = activation.target
         if self._closing or self._activation is not activation or not hwnd:
             return
-        control_down = False
-        v_down = False
         try:
-            if not win32gui.IsWindow(hwnd) or win32gui.GetForegroundWindow() != hwnd:
+            if not window_is_valid(hwnd) or not token_is_foreground(hwnd):
                 raise RuntimeError("原窗口未能获得焦点")
-            modifiers = (win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_SHIFT, win32con.VK_LWIN, win32con.VK_RWIN)
-            if any(win32api.GetAsyncKeyState(key) & 0x8000 for key in modifiers):
+            if modifiers_are_down():
                 if attempt < 5:
                     QTimer.singleShot(50, lambda: self._send_paste_keys(result, attempt + 1))
                 else:
-                    self._notify_error("自动粘贴已取消", "请松开 Ctrl、Alt、Shift 或 Win 后，重新选择记录。")
+                    self._notify_error("自动粘贴已取消", "请松开 Ctrl、Alt、Shift 或 Command 后，重新选择记录。")
                 return
             if not self._paste_clipboard_matches(result.sequence):
                 return
-            win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
-            control_down = True
-            win32api.keybd_event(ord("V"), 0, 0, 0)
-            v_down = True
-            win32api.keybd_event(ord("V"), 0, win32con.KEYEVENTF_KEYUP, 0)
-            v_down = False
-            win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
-            control_down = False
+            send_paste_shortcut()
         except Exception as exc:
-            self._notify_error("自动粘贴失败", f"内容已复制，可手动按 Ctrl+V。{exc}")
-        finally:
-            if v_down:
-                try:
-                    win32api.keybd_event(ord("V"), 0, win32con.KEYEVENTF_KEYUP, 0)
-                except Exception:
-                    pass
-            if control_down:
-                try:
-                    win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
-                except Exception:
-                    pass
+            self._notify_error("自动粘贴失败", f"内容已复制，可手动按 {paste_shortcut_label()}。{exc}")
+            release_paste_shortcut()
 
     def _blob_key(self, item: ClipboardItem) -> tuple | None:
         if item.db_id is not None:
@@ -1582,6 +1607,7 @@ class ClipHistApp:
             return
         self._closing = True
         self._refresh_timer.stop()
+        self._stop_instance_server()
         self._clipboard_executor.shutdown(wait=True, cancel_futures=True)
         try:
             self.listener.stop()

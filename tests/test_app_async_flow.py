@@ -4,6 +4,8 @@ from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 
+import sys
+
 import pytest
 
 import cliphist.qt_app as qt_app_module
@@ -151,6 +153,7 @@ def test_copying_an_edited_record_does_not_reuse_old_text_from_the_blob_cache():
     assert [(item.text, item.image_bytes) for item in written] == [("after edit", b"dib")]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows paste integration")
 def test_scheduled_paste_uses_the_original_window_and_stops_after_a_new_selection(monkeypatch):
     app = _app()
     timers, focused, keys = [], [], []
@@ -172,6 +175,7 @@ def test_scheduled_paste_uses_the_original_window_and_stops_after_a_new_selectio
     assert not keys
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows paste integration")
 @pytest.mark.parametrize("change", ["external copy", "copy at close", "held modifier", "neither"])
 def test_auto_paste_only_sends_keys_for_the_selected_clipboard_write(monkeypatch, change):
     app = _app()

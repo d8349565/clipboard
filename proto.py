@@ -1,7 +1,7 @@
 import time
 
 from cliphist.store import ClipboardHistory
-from cliphist.win_listener import ClipboardListener, HotkeyEvent
+from cliphist.listener import ClipboardListener, HotkeyEvent
 
 
 def main() -> None:

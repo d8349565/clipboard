@@ -129,7 +129,7 @@ def test_ctrl_hover_is_temporary_and_explicit_preview_survives_ctrl_release():
 
 def test_global_shortcut_dispatch_does_not_depend_on_panel_focus():
     from cliphist.qt_app import ClipHistApp, HOTKEY_TOGGLE_PANEL, HOTKEY_TOGGLE_PAUSE
-    from cliphist.win_listener import HotkeyEvent
+    from cliphist.listener import HotkeyEvent
     from cliphist.hotkeys import parse_hotkey_sequence
     calls = []
     instance = ClipHistApp.__new__(ClipHistApp)

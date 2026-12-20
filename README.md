@@ -1,6 +1,6 @@
 # ClipHist 剪贴板历史工具
 
-ClipHist 是一个 Windows 剪贴板历史管理工具，常驻系统托盘，自动记录复制内容，方便随时查找和复用。
+ClipHist 是一个剪贴板历史管理工具，支持 Windows 和 macOS。程序常驻系统托盘或菜单栏，自动记录复制内容，方便随时查找和复用。
 
 ## 功能特性
 
@@ -23,7 +23,38 @@ ClipHist 是一个 Windows 剪贴板历史管理工具，常驻系统托盘，�
 
 ## 安装运行
 
-### 方式一：直接运行源码
+### macOS 源码运行
+
+在项目目录打开终端，首次使用时创建环境并安装依赖：
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+之后运行：
+
+```bash
+./start_cliphist.sh
+```
+
+也可以直接执行 `.venv/bin/python run.py`。按 `Alt+C`（Option+C）打开面板；退出请使用菜单栏图标菜单。
+
+数据保存在 `~/Library/Application Support/ClipHist`。全局快捷键和自动粘贴需要在「系统设置 › 隐私与安全性」中允许辅助功能；如果系统尚未授权，仍可通过菜单栏图标打开面板并复制记录。
+
+开启开机自启：
+
+```bash
+./enable_autostart.sh
+```
+
+关闭自启：
+
+```bash
+./enable_autostart.sh remove
+```
+
+### Windows 源码运行
 
 无需打包 EXE。在项目目录打开 PowerShell，首次使用时创建环境并安装依赖：
 
@@ -133,11 +164,11 @@ powershell -ExecutionPolicy Bypass -File build_windows.ps1 -Mode onedir
 
 | 文件       | 路径                                   |
 | ---------- | -------------------------------------- |
-| 配置文件   | `%APPDATA%\ClipHist\config.json`     |
-| 收藏记录   | `%APPDATA%\ClipHist\favorites.json`  |
-| 提示词和分类 | `%APPDATA%\ClipHist\prompts.json` |
-| 历史数据库 | `%APPDATA%\ClipHist\history.sqlite3`（默认，可在设置中自定义） |
-| 运行日志     | `%APPDATA%\ClipHist\cliphist.log`                           |
+| 配置文件   | Windows：`%APPDATA%\ClipHist\config.json`；macOS：`~/Library/Application Support/ClipHist/config.json` |
+| 收藏记录   | 同一数据目录下的 `favorites.json` |
+| 提示词和分类 | 同一数据目录下的 `prompts.json` |
+| 历史数据库 | 同一数据目录下的 `history.sqlite3`（默认，可在设置中自定义） |
+| 运行日志     | 同一数据目录下的 `cliphist.log` |
 
 提示词以明文保存在本机，清空历史和关闭历史持久化均不影响提示词。备份历史数据库时，提示词文件需单独备份。
 
@@ -158,7 +189,8 @@ powershell -ExecutionPolicy Bypass -File build_windows.ps1 -Mode onedir
 
 **启动报依赖缺失**
 
-- 重新执行：`python -m pip install -r requirements.txt`
+- Windows 重新执行：`python -m pip install -r requirements.txt`
+- macOS 重新执行：`.venv/bin/python -m pip install -r requirements.txt`
 
 ## 退出程序
 

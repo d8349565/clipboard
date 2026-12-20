@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 
 from collections import OrderedDict
 from dataclasses import dataclass, replace
@@ -182,7 +183,7 @@ _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
             ("打开设置", "点击工具栏右侧齿轮按钮，或托盘右键菜单「设置」。"),
             ("自定义热键", "支持 Ctrl / Alt / Shift / Win 与字母、数字、方向键、F1–F24 的组合。"),
             ("历史条数", "最大保存条数（50–10000），超出后自动淘汰最旧的记录。"),
-            ("开机自启", "勾选后在 Windows 启动文件夹创建快捷方式，开机自动运行。"),
+            ("开机自启", "勾选后在登录时自动运行。Windows 写入启动文件夹，macOS 写入 LaunchAgents。"),
             ("窗口大小", "可设置面板初始宽度（400–1600 px）和高度（440–1200 px），保存后立即生效。"),
             ("持久化存储", "托盘菜单「启用持久化」后，历史写入 SQLite 数据库，重启不丢失。"),
         ],
@@ -194,7 +195,7 @@ _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
             ("移动窗口", "拖动面板顶部标题栏可移动窗口；右下角拖动手柄可调整大小。"),
             ("分页浏览", "历史记录过多时，列表底部显示分页控件，可快速跳转到上一页 / 下一页。"),
             ("清空历史", "在更多菜单中选择「清空历史」。收藏和提示词不受影响。"),
-            ("数据位置", "配置文件和数据库位于 %APPDATA%\\ClipHist，可手动备份或迁移。"),
+            ("数据位置", "配置文件和数据库位于本机应用数据目录中的 ClipHist 文件夹，可手动备份或迁移。"),
         ],
     ),
 ]
@@ -276,7 +277,7 @@ class HelpDialog(QDialog):
 
         # ── Footer ──
         footer = QLabel(
-            "数据目录：<b>%APPDATA%\\ClipHist</b>　·　托盘右键菜单可快速访问所有功能",
+            "数据目录：<b>ClipHist 应用数据文件夹</b>　·　托盘右键菜单可快速访问所有功能",
             card,
         )
         footer.setObjectName("helpFooter")
@@ -677,6 +678,9 @@ class _ClipListWidget(QListWidget):
 def _qimage_from_dib(dib: bytes) -> QImage | None:
     if not dib:
         return None
+    decoded = QImage.fromData(dib)
+    if decoded is not None and not decoded.isNull():
+        return decoded
     import struct
 
     try:
@@ -1992,6 +1996,10 @@ class ClipPanel(QWidget):
             self._auto_hide_timer.stop()
 
     def _foreground_pid(self) -> int | None:
+        if sys.platform == "darwin":
+            from .mac_desktop import foreground_pid
+
+            return foreground_pid()
         if os.name != "nt":
             return None
         try:
@@ -2008,6 +2016,10 @@ class ClipPanel(QWidget):
             return None
 
     def _is_mouse_button_down(self) -> bool:
+        if sys.platform == "darwin":
+            from .mac_desktop import mouse_buttons_down
+
+            return mouse_buttons_down()
         if os.name != "nt":
             return False
         try:

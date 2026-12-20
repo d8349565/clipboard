@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-- Windows clipboard history tool, PySide6 + pywin32
+- Clipboard history tool for Windows and macOS, PySide6 plus platform clipboard APIs
 - Single-instance, tray UI, persistent history, favorites, hotkey fallback
 
 ## Build & Run
@@ -21,7 +21,7 @@
 
 ## Agent Guidance
 
-- Prefer PySide6 for UI, pywin32 for clipboard/hotkey
+- Prefer PySide6 for UI; use pywin32 on Windows and AppKit/Quartz on macOS for clipboard and hotkeys
 - Do not duplicate single-instance logic
 - Always check for dependency errors and show user-friendly message
 - Persist history only if enabled

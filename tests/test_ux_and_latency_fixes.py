@@ -11,7 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-import win32con
+
+win32con = pytest.importorskip("win32con")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox

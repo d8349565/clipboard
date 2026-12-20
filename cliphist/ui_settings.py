@@ -382,7 +382,9 @@ class SettingsDialog(QDialog):
         folder = os.path.dirname(os.path.abspath(path))
         try:
             os.makedirs(folder, exist_ok=True)
-            os.startfile(folder)  # type: ignore[attr-defined]
+            from .desktop import open_path
+
+            open_path(folder)
         except Exception as exc:
             QMessageBox.warning(self, "打开目录", f"无法打开数据目录：{exc}")
 

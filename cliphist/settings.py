@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import sys
 from dataclasses import asdict, dataclass
 from tempfile import NamedTemporaryFile
 
@@ -31,7 +32,10 @@ class AppSettings:
 
 
 def default_app_dir() -> str:
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    if sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    else:
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
     return os.path.join(base, "ClipHist")
 
 

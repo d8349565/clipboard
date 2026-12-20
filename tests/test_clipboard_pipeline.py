@@ -1,25 +1,40 @@
 from __future__ import annotations
 
+import sys
+
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import pytest
-import win32con
-import win32clipboard
 
-import cliphist.capture as capture
-import cliphist.set_clipboard as set_clipboard
-import cliphist.win_listener as win_listener
-from cliphist.clipboard_util import open_clipboard
 from cliphist.models import ClipboardItem
 from cliphist.text_util import SHORT_TEXT_LIMIT, trim_plain_text
+
+if sys.platform == "win32":
+    import win32con
+    import win32clipboard
+
+    import cliphist.capture as capture
+    import cliphist.set_clipboard as set_clipboard
+    import cliphist.win_listener as win_listener
+    from cliphist.clipboard_util import open_clipboard
+else:
+    win32con = None
+    win32clipboard = None
+    capture = None
+    set_clipboard = None
+    win_listener = None
+    open_clipboard = None
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows clipboard APIs")
 
 
 def _image(payload: bytes) -> ClipboardItem:
     return ClipboardItem(datetime.now(timezone.utc), "image", raw_bytes=payload)
 
 
+@windows_only
 def test_image_capture_checks_hglobal_size_before_copying(monkeypatch) -> None:
     dibv5_fmt = getattr(win32con, "CF_DIBV5", 17)
     available = {dibv5_fmt, win32con.CF_DIB}
@@ -49,6 +64,7 @@ def test_image_capture_checks_hglobal_size_before_copying(monkeypatch) -> None:
     assert copied_formats == [win32con.CF_DIB]
 
 
+@windows_only
 def test_image_capture_reports_largest_oversized_format_without_copy(monkeypatch) -> None:
     dibv5_fmt = getattr(win32con, "CF_DIBV5", 17)
     available = {dibv5_fmt, win32con.CF_DIB}
@@ -73,6 +89,7 @@ def test_image_capture_reports_largest_oversized_format_without_copy(monkeypatch
     get_data.assert_not_called()
 
 
+@windows_only
 def test_image_capture_falls_back_when_one_format_cannot_be_read(monkeypatch) -> None:
     dibv5_fmt = getattr(win32con, "CF_DIBV5", 17)
     monkeypatch.setattr(capture.win32clipboard, "IsClipboardFormatAvailable", lambda fmt: True)
@@ -89,6 +106,7 @@ def test_image_capture_falls_back_when_one_format_cannot_be_read(monkeypatch) ->
     assert oversized == 0
 
 
+@windows_only
 def test_capture_returns_oversized_notice_without_history_item(monkeypatch) -> None:
     dibv5_fmt = getattr(win32con, "CF_DIBV5", 17)
     image_formats = {dibv5_fmt, win32con.CF_DIB}
@@ -115,6 +133,7 @@ def test_capture_returns_oversized_notice_without_history_item(monkeypatch) -> N
     assert result.limit == capture.MAX_IMAGE_BYTES
 
 
+@windows_only
 def test_capture_continues_to_image_when_rich_format_read_fails(monkeypatch) -> None:
     dibv5_fmt = getattr(win32con, "CF_DIBV5", 17)
     monkeypatch.setattr(capture, "open_clipboard", lambda hwnd: nullcontext())
@@ -139,6 +158,7 @@ def test_capture_continues_to_image_when_rich_format_read_fails(monkeypatch) -> 
     assert result.raw_bytes == b"dib"
 
 
+@windows_only
 def test_open_clipboard_does_not_sleep_after_final_failed_attempt(monkeypatch) -> None:
     open_clipboard_mock = Mock(side_effect=[RuntimeError("busy")] * 3)
     close_clipboard_mock = Mock()
@@ -181,6 +201,7 @@ def test_trim_preserves_whitespace_tables_and_long_multiline_text(source):
     ("html", b"<p>001234567890123456</p>"),
     ("rtf", br"{\rtf1\ansi 001234567890123456}"),
 ])
+@windows_only
 def test_numeric_text_never_goes_through_the_clipboard_handle_api(monkeypatch, kind, raw):
     writes = []
     monkeypatch.setattr(set_clipboard, "open_clipboard", lambda hwnd: nullcontext())
@@ -199,6 +220,7 @@ def test_numeric_text_never_goes_through_the_clipboard_handle_api(monkeypatch, k
     assert writes == expected
 
 
+@windows_only
 def test_trim_is_opt_in_and_does_not_modify_original_or_rich_text(monkeypatch):
     write = Mock()
     monkeypatch.setattr(set_clipboard, "open_clipboard", lambda hwnd: nullcontext())
@@ -219,6 +241,7 @@ def test_trim_is_opt_in_and_does_not_modify_original_or_rich_text(monkeypatch):
         write.assert_called_with(source, win32con.CF_UNICODETEXT)
 
 
+@windows_only
 def test_set_image_rejects_missing_blob_before_emptying_clipboard(monkeypatch) -> None:
     empty = Mock()
     monkeypatch.setattr(set_clipboard, "open_clipboard", Mock(side_effect=AssertionError("must not open")))
@@ -230,6 +253,7 @@ def test_set_image_rejects_missing_blob_before_emptying_clipboard(monkeypatch) -
     empty.assert_not_called()
 
 
+@windows_only
 def test_set_image_rejects_oversized_blob_before_emptying_clipboard(monkeypatch) -> None:
     empty = Mock()
     monkeypatch.setattr(set_clipboard, "MAX_IMAGE_BYTES", 4)
@@ -242,6 +266,7 @@ def test_set_image_rejects_oversized_blob_before_emptying_clipboard(monkeypatch)
     empty.assert_not_called()
 
 
+@windows_only
 def test_set_image_preserves_original_dib_bytes(monkeypatch) -> None:
     calls: list[tuple[int, object]] = []
     monkeypatch.setattr(set_clipboard, "open_clipboard", lambda hwnd: nullcontext())
@@ -258,6 +283,7 @@ def test_set_image_preserves_original_dib_bytes(monkeypatch) -> None:
     assert calls == [(-1, None), (win32con.CF_DIB, payload)]
 
 
+@windows_only
 def test_listener_ignores_cancelled_timer_generation(monkeypatch) -> None:
     timers = []
 
