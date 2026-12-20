@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
 
@@ -23,7 +23,16 @@ _ASSETS = Path(__file__).resolve().parent.parent / "assets" / "ui"
 
 
 def app_logo(size: int, dpr: float) -> QPixmap:
-    return QIcon(str(_ASSETS.parent / "icon.ico")).pixmap(QSize(size, size), dpr)
+    target = max(1, round(size * dpr))
+    for name in ("icon.png", "icon.ico"):
+        image = QImage(str(_ASSETS.parent / name))
+        if image.isNull():
+            continue
+        scaled = image.scaled(target, target, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        pixmap = QPixmap.fromImage(scaled)
+        pixmap.setDevicePixelRatio(dpr)
+        return pixmap
+    return QPixmap()
 
 
 def control_icon(kind: str, color: str) -> QIcon:
