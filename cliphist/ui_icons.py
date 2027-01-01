@@ -18,6 +18,9 @@ _ICONS = {
     "keyboard": "keyboard", "left": "chevron-left", "right": "chevron-right",
     "help": "book-open", "palette": "palette", "database": "database",
     "dims": "panels-top-left",
+    "share": "arrow-left-right", "phone": "smartphone", "computer": "laptop",
+    "refresh": "refresh-cw", "send": "send", "success": "circle-check",
+    "network": "wifi", "folder": "folder-open", "file": "file",
 }
 _ASSETS = Path(__file__).resolve().parent.parent / "assets" / "ui"
 

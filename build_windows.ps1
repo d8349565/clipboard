@@ -126,6 +126,13 @@ $pyinstallerArgs += @(
     "--exclude-module", "PySide6.QtWebSockets",
     "--exclude-module", "PySide6.QtXml",
     "--exclude-module", "PySide6.QtXmlPatterns",
+    # Imports made from compiled extensions are invisible to static analysis.
+    "--collect-submodules", "zeroconf",
+    "--hidden-import", "kcp.exceptions",
+    # Bundle the notices supplied with the LAN transfer libraries.
+    "--copy-metadata", "zeroconf",
+    "--copy-metadata", "kcp",
+    "--copy-metadata", "ifaddr",
     # Hidden imports for pywin32
     "--hidden-import", "win32api",
     "--hidden-import", "win32gui",

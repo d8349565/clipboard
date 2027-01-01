@@ -1,2 +1,6 @@
 PySide6>=6.6
 pywin32>=306
+cryptography>=44
+ifaddr>=0.2.0
+kcp==0.1.6
+zeroconf>=0.140

@@ -1229,6 +1229,7 @@ class ClipPanel(QWidget):
         self._preview_hover = False
         self._active_category: str = "all"  # "all", "text", "image", "files", "link", "html", "rtf"
         self._panel_closed = False
+        self._share_dialog = None
         self._was_active: bool = False
         self._keep_open_after_favorite_drop = False
         self._last_auto_hide_monotonic: float = 0.0
@@ -1476,6 +1477,15 @@ class ClipPanel(QWidget):
         sep.setObjectName("headerRule")
         sep.setFixedSize(1, 16)
         title_bar.addWidget(sep)
+        self._btn_share = QToolButton(card)
+        self._btn_share.setObjectName("btnShare")
+        self._btn_share.setText("小米互传")
+        self._btn_share.setAccessibleName("小米互传，接收手机文件")
+        self._btn_share.setToolTip("小米互传，打开后手机可发现本机 10 分钟")
+        self._btn_share.setFixedHeight(32)
+        self._btn_share.setIconSize(QSize(17, 17))
+        self._btn_share.clicked.connect(lambda: self._open_share())
+        title_bar.addWidget(self._btn_share)
         self._btn_settings = QToolButton(card)
         self._btn_settings.setAccessibleName("设置")
         self._btn_settings.setToolTip("设置")
@@ -1502,6 +1512,7 @@ class ClipPanel(QWidget):
         self._act_pin = self._more_menu.addAction("置顶提示词", self._pin_prompt)
         self._act_delete_prompt = self._more_menu.addAction("删除提示词…", self._delete_prompt)
         self._more_menu.addSeparator()
+        self._more_menu.addAction("小米互传…", self._open_share)
         self._act_help = self._more_menu.addAction("使用指南")
         self._act_help.triggered.connect(self._show_help)
         self._act_clear = self._more_menu.addAction("清空历史…")
@@ -1582,7 +1593,13 @@ class ClipPanel(QWidget):
         self._btn_preview_mode = QToolButton(card)
         self._btn_preview_mode.setObjectName("btnText")
         self._btn_preview_mode.clicked.connect(self._toggle_preview)
-        for button in (self._btn_prompt, self._btn_preview_mode):
+        self._btn_send = QToolButton(card)
+        self._btn_send.setObjectName("btnText")
+        self._btn_send.setText("发送")
+        self._btn_send.setAccessibleName("用小米互传发送所选内容")
+        self._btn_send.setToolTip("用小米互传发送所选内容（Alt+S），手机也可向本机发送")
+        self._btn_send.clicked.connect(lambda: self._open_share(True))
+        for button in (self._btn_prompt, self._btn_send, self._btn_preview_mode):
             button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             button.setIconSize(QSize(17, 17))
             button.setFixedHeight(38)
@@ -1640,8 +1657,8 @@ class ClipPanel(QWidget):
             self._search, self._btn_more_types, self._btn_new_prompt, self._navigation,
             self._categories.tabs, self._categories.manage, self._btn_top, self._btn_del_fav,
             self._btn_del_history, *self._lists, self._btn_prev_page, self._btn_next_page,
-            self._btn_prompt, self._btn_preview_mode, self._btn_activate, self._btn_pause,
-            self._btn_settings, self._btn_more, self._btn_close,
+            self._btn_prompt, self._btn_send, self._btn_preview_mode, self._btn_activate, self._btn_pause,
+            self._btn_share, self._btn_settings, self._btn_more, self._btn_close,
         )
         for first, second in zip(focus_order, focus_order[1:]):
             QWidget.setTabOrder(first, second)
@@ -1959,6 +1976,8 @@ class ClipPanel(QWidget):
         super().showEvent(event)
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
+        if self._share_dialog is not None:
+            self._share_dialog.reject()
         self._auto_hide_timer.stop()
         self._focus_watch_timer.stop()
         self._was_active = False
@@ -2186,6 +2205,9 @@ class ClipPanel(QWidget):
             if main_focus and key == Qt.Key_F and modifiers & Qt.ControlModifier and not modifiers & (Qt.AltModifier | Qt.MetaModifier):
                 self._search.setFocus()
                 self._search.selectAll()
+                return True
+            if main_focus and key == Qt.Key_S and modifiers == Qt.AltModifier:
+                self._open_share(True)
                 return True
             if main_focus and key == Qt.Key_F and modifiers == Qt.AltModifier:
                 self._toggle_current_favorite()
@@ -3054,6 +3076,35 @@ class ClipPanel(QWidget):
             fid = None
         return fid if fid in fav_ids else None
 
+    def _open_share(self, selected: bool = False) -> None:
+        if self._share_dialog is not None:
+            self._share_dialog.raise_()
+            self._share_dialog.activateWindow()
+            return
+        try:
+            from .ui_mishare import ShareDialog
+        except ImportError:
+            QMessageBox.warning(self, "小米互传", "互传组件未安装，请更新应用或安装 requirements.txt 中的依赖。")
+            return
+        items = []
+        if selected:
+            widget = self._current_list()
+            rows = sorted(widget.selectedItems(), key=widget.row)
+            if not rows and widget.currentItem() is not None:
+                rows = [widget.currentItem()]
+            items = [row.data(ROLE_ITEM) for row in rows]
+            if not items or any(item is None for item in items):
+                return
+        self._close_preview()
+        dialog = ShareDialog(self, items)
+        self._share_dialog = dialog
+        dialog.finished.connect(self._share_finished)
+        dialog.open()
+
+    def _share_finished(self):
+        self._share_dialog = None
+        self._resume_after_dialog()
+
     def _show_context_menu(self, widget: QListWidget, pos) -> None:
         it = widget.itemAt(pos)
         if it is None:
@@ -3071,6 +3122,7 @@ class ClipPanel(QWidget):
         if widget is self._list_prompts:
             prompt = it.data(ROLE_PROMPT)
             menu.addAction("仅复制正文", lambda: self._activate_current(False))
+            menu.addAction("用小米互传发送…", lambda: self._open_share(True))
             menu.addAction("编辑提示词…", self._prompt_action)
             menu.addAction("取消置顶" if prompt.pinned else "置顶", self._pin_prompt)
             menu.addSeparator()
@@ -3086,6 +3138,7 @@ class ClipPanel(QWidget):
             act_edit = menu.addAction("编辑文本")
         if self._can_save_prompt(item_obj):
             menu.addAction("存为提示词…", self._prompt_action)
+        menu.addAction("用小米互传发送…", lambda: self._open_share(True))
         act_del = None
         act_del_history = None
         act_up = None
@@ -3225,9 +3278,12 @@ class ClipPanel(QWidget):
     def _sync_compact_layout(self) -> None:
         compact = self.width() < 510
         self._sync_tab_labels()
-        self._keyboard_hint.setVisible(self.width() >= 570)
-        for button in (self._btn_prompt, self._btn_preview_mode):
+        self._keyboard_hint.setVisible(self.width() >= 630)
+        self._btn_share.setToolButtonStyle(Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon)
+        for button in (self._btn_prompt, self._btn_send, self._btn_preview_mode):
             button.setToolButtonStyle(Qt.ToolButtonTextOnly if compact else Qt.ToolButtonTextBesideIcon)
+        if self.width() < 440:
+            self._btn_send.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self._categories.manage.setToolButtonStyle(Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon)
         self._btn_new_prompt.setText("新建" if compact else "新建提示词")
         self._btn_new_prompt.setAccessibleName("新建提示词")
@@ -3277,6 +3333,8 @@ class ClipPanel(QWidget):
         self._logo.setPixmap(app_logo(30, dpr))
         self._search_icon.setPixmap(type_icon("search", colors["muted"], 19, dpr))
         self._btn_activate.setIcon(control_icon("enter", colors["accent_text"]))
+        self._btn_share.setIcon(control_icon("share", colors["accent"]))
+        self._btn_send.setIcon(control_icon("send", colors["accent"]))
         self._btn_new_prompt.setIcon(control_icon("plus", colors["accent"]))
         self._btn_activate.setIconSize(QSize(17, 17))
         for control, kind in (
@@ -3337,6 +3395,7 @@ class ClipPanel(QWidget):
         self._btn_settings.setVisible(self._on_open_settings is not None)
         self._btn_activate.setEnabled(current is not None)
         self._btn_preview_mode.setEnabled(current is not None)
+        self._btn_send.setEnabled(current is not None)
         self._act_copy_only.setEnabled(current is not None)
         self._act_edit.setEnabled(current is not None and current.item_type == "text" and self._edit_item is not None)
         self._act_favorite.setEnabled(current is not None and self._toggle_favorite is not None)
@@ -3403,6 +3462,9 @@ class ClipPanel(QWidget):
                 background: {c['surface_alt']}; border-color: {c['border']}; }}
             #btnCategoryChip:hover, #btnCategoryChip:focus {{ border-color: {c['accent']}; }}
             #btnIcon, #btnHeader {{ padding: 0; }}
+            #btnShare {{ color: {c['accent']}; font-size: 13px; font-weight: 600; padding: 0 6px; }}
+            #btnShare:hover {{ background: {c['selection']}; }}
+            #btnShare:pressed {{ background: {c['outline']}; }}
             #newPrompt {{ color: {c['accent']}; background: {c['selection']}; border-color: {c['outline']};
                 padding: 5px 13px; font-weight: 600; }}
             #newPrompt:hover, #newPrompt:focus {{ border-color: {c['accent']}; }}
