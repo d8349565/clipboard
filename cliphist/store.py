@@ -18,11 +18,27 @@ class ClipboardHistory:
         self._max_items = max_items
         self._max_blob_bytes = max_blob_bytes
         self._items: Deque[ClipboardItem] = deque(maxlen=max_items)
+        self._blob_bytes_total = 0
+        self._by_record_key: dict[object, ClipboardItem] = {}
         self._lock = RLock()
 
     @property
     def max_items(self) -> int:
         return self._max_items
+
+    def _rebuild_indices(self) -> None:
+        total = 0
+        by_key: dict[object, ClipboardItem] = {}
+        for item in self._items:
+            raw = item.raw_bytes
+            img = item.image_bytes
+            if raw is not None:
+                total += len(raw)
+            if img is not None:
+                total += len(img)
+            by_key[item.record_key] = item
+        self._blob_bytes_total = total
+        self._by_record_key = by_key
 
     def set_max_items(self, max_items: int) -> None:
         if max_items <= 0:
@@ -33,21 +49,23 @@ class ClipboardHistory:
             items = list(self._items)[:max_items]
             self._max_items = max_items
             self._items = deque(items, maxlen=max_items)
+            self._rebuild_indices()
 
     def reset(self, items: list[ClipboardItem]) -> None:
         with self._lock:
             self._items = deque(items[: self._max_items], maxlen=self._max_items)
+            self._rebuild_indices()
 
     @staticmethod
     def _item_blob_bytes(item: ClipboardItem) -> int:
-        return len(item.raw_bytes or b"") + len(item.image_bytes or b"")
+        raw = item.raw_bytes
+        img = item.image_bytes
+        return (len(raw) if raw is not None else 0) + (len(img) if img is not None else 0)
 
     def _enforce_blob_budget(self) -> None:
-        if len(self._items) <= 1:
+        if len(self._items) <= 1 or self._blob_bytes_total <= self._max_blob_bytes:
             return
-        total = sum(self._item_blob_bytes(item) for item in self._items)
-        if total <= self._max_blob_bytes:
-            return
+        total = self._blob_bytes_total
         items_list = list(self._items)
         newest = items_list[0]
         kept_reversed: list[ClipboardItem] = []
@@ -55,39 +73,52 @@ class ClipboardHistory:
             blob_size = self._item_blob_bytes(item)
             if total > self._max_blob_bytes and blob_size > 0:
                 total -= blob_size
+                self._by_record_key.pop(item.record_key, None)
                 continue
             kept_reversed.append(item)
         self._items = deque([newest, *reversed(kept_reversed)], maxlen=self._max_items)
+        self._blob_bytes_total = total
 
     def add(self, item: ClipboardItem) -> bool:
         with self._lock:
             if self._items and self._items[0].dedupe_key() == item.dedupe_key():
                 return False
+            if len(self._items) == self._max_items:
+                evicted = self._items.pop()
+                self._blob_bytes_total -= self._item_blob_bytes(evicted)
+                if self._by_record_key.get(evicted.record_key) is evicted:
+                    self._by_record_key.pop(evicted.record_key, None)
             self._items.appendleft(item)
+            self._by_record_key[item.record_key] = item
+            self._blob_bytes_total += self._item_blob_bytes(item)
             self._enforce_blob_budget()
             return True
 
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+            self._by_record_key.clear()
+            self._blob_bytes_total = 0
 
     def contains_record(self, item: ClipboardItem) -> bool:
         with self._lock:
-            return any(
-                current.record_key is item.record_key
+            current = self._by_record_key.get(item.record_key)
+            return (
+                current is not None
                 and current.db_id == item.db_id
                 and current._fingerprint == item._fingerprint
-                for current in self._items
             )
 
     def edit_item(
         self, old_item: ClipboardItem, new_item: ClipboardItem, *, from_favorites: bool
     ) -> ClipboardItem | None:
         with self._lock:
-            index = next(
-                (i for i, current in enumerate(self._items) if current.record_key is old_item.record_key),
-                None,
-            )
+            index = None
+            if old_item.record_key in self._by_record_key:
+                index = next(
+                    (i for i, current in enumerate(self._items) if current.record_key is old_item.record_key),
+                    None,
+                )
             if index is None and from_favorites and old_item._fingerprint:
                 # Favorites retain the capture time; SQLite stores whole milliseconds.
                 created_ms = int(old_item.created_at.timestamp() * 1000)
@@ -104,17 +135,24 @@ class ClipboardHistory:
             if index is None:
                 return None
             current = self._items[index]
-            self._items[index] = replace(
+            updated = replace(
                 new_item, record_key=current.record_key, db_id=current.db_id, created_at=current.created_at
             )
+            self._items[index] = updated
+            self._by_record_key[updated.record_key] = updated
+            self._blob_bytes_total += self._item_blob_bytes(updated) - self._item_blob_bytes(current)
             return current
 
     def mark_persisted(self, original: ClipboardItem, row_id: int) -> ClipboardItem | None:
         with self._lock:
+            if original.record_key not in self._by_record_key:
+                return None
             for index, current in enumerate(self._items):
                 if current.record_key is original.record_key:
                     stored = current.prepared().with_db_id(row_id).slim()
                     self._items[index] = stored
+                    self._by_record_key[stored.record_key] = stored
+                    self._blob_bytes_total += self._item_blob_bytes(stored) - self._item_blob_bytes(current)
                     return stored
         return None
 
@@ -128,6 +166,8 @@ class ClipboardHistory:
             for current in self._items:
                 if current.record_key in keys:
                     removed.append(current)
+                    self._by_record_key.pop(current.record_key, None)
+                    self._blob_bytes_total -= self._item_blob_bytes(current)
                 else:
                     kept.append(current)
             self._items = deque(kept, maxlen=self._max_items)
@@ -136,16 +176,16 @@ class ClipboardHistory:
     def remove_many(self, items: list[ClipboardItem]) -> int:
         """Remove exact records and resolve content-only requests once per item."""
         with self._lock:
-            existing = {item.record_key for item in self._items}
-            targets = [item for item in items if item.record_key in existing]
+            targets = [item for item in items if item.record_key in self._by_record_key]
             selected_keys = {item.record_key for item in targets}
             missing = Counter(
-                item._fingerprint for item in items if item.record_key not in existing and item._fingerprint
+                item._fingerprint for item in items if item.record_key not in self._by_record_key and item._fingerprint
             )
-            for current in self._items:
-                if current.record_key not in selected_keys and missing[current._fingerprint] > 0:
-                    targets.append(current)
-                    missing[current._fingerprint] -= 1
+            if missing:
+                for current in self._items:
+                    if current.record_key not in selected_keys and missing[current._fingerprint] > 0:
+                        targets.append(current)
+                        missing[current._fingerprint] -= 1
             return len(self.remove_many_items(targets))
 
     def items(self) -> list[ClipboardItem]:

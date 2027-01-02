@@ -141,28 +141,36 @@ class Event:
         return int.from_bytes(value, "big")
 
 
-def protect(key: bytes, data: bytes) -> bytes:
+def _cipher(key: bytes | AESGCM) -> AESGCM:
+    return key if isinstance(key, AESGCM) else AESGCM(key)
+
+
+def protect(key: bytes | AESGCM, data: bytes) -> bytes:
     nonce = os.urandom(12)
-    return nonce + AESGCM(key).encrypt(nonce, data, None)
+    return nonce + _cipher(key).encrypt(nonce, data, None)
 
 
-def read_protected(key: bytes, data: bytes) -> bytes:
+def read_protected(key: bytes | AESGCM, data: bytes) -> bytes:
     require(len(data) >= 28)
-    return AESGCM(key).decrypt(data[:12], data[12:], None)
+    return _cipher(key).decrypt(data[:12], data[12:], None)
 
 
-def file_block(key: bytes, stream: int, offset: int, data: bytes) -> bytes:
+def file_block(key: bytes | AESGCM, stream: int, offset: int, data: bytes) -> bytes:
     trailer = event(256, {0: b"", 1: stream, 2: Long(offset), 3: len(data)})
-    blob = protect(key, data + trailer + struct.pack(">H", len(trailer)))
+    nonce = os.urandom(12)
+    ct = _cipher(key).encrypt(nonce, b"".join((data, trailer, struct.pack(">H", len(trailer)))), None)
     # The file channel carries the authentication tag immediately after the nonce.
-    return struct.pack(">6xI", len(blob)) + blob[:12] + blob[-16:] + blob[12:-16]
+    mv = memoryview(ct)
+    return b"".join((struct.pack(">6xI", 12 + len(ct)), nonce, mv[-16:], mv[:-16]))
 
 
-async def read_block(reader, key: bytes, stream: int, offset: int) -> bytes:
+async def read_block(reader, key: bytes | AESGCM, stream: int, offset: int) -> bytes:
     n, = struct.unpack(">6xI", await reader.readexactly(10))
     require(30 <= n <= 16 * 1024**2)
     blob = await reader.readexactly(n)
-    data = read_protected(key, blob[:12] + blob[28:] + blob[12:28])
+    mv = memoryview(blob)
+    ct = b"".join((mv[28:], mv[12:28]))
+    data = _cipher(key).decrypt(blob[:12], ct, None)
     pos = len(data) - 2 - int.from_bytes(data[-2:], "big")
     require(pos >= 0)
     trailer = Event(data[pos:-2], 256)

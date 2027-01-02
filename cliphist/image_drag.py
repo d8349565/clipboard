@@ -1,6 +1,7 @@
 """Prepare temporary PNG files off the GUI thread for native file drops."""
 from collections import OrderedDict
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import tempfile
 from typing import Callable
@@ -37,8 +38,17 @@ class _ExportTask(QRunnable):
             image = QImage(str(self.path)) if self.path.exists() else self.decode(self.raw)
             if image is None or image.isNull():
                 raise ValueError("图片内容不可用")
-            if not self.path.exists() and not image.save(str(self.path), "PNG"):
-                raise OSError("无法创建拖拽临时图片")
+            if not self.path.exists():
+                tmp_path = self.path.with_name(self.path.name + ".tmp")
+                try:
+                    if not image.save(str(tmp_path), "PNG"):
+                        raise OSError("无法创建拖拽临时图片")
+                    os.replace(tmp_path, self.path)
+                finally:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             result.image = image
             result.thumbnail = image.scaled(128, 128, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         except Exception:
@@ -83,6 +93,14 @@ class ImageDragStore(QObject):
             self._active[key] = task
             self._pool.start(task)
         return None
+
+    def ready_png_paths(self) -> dict[str, Path]:
+        """Return only fully written PNG paths (excluding active exports and failures)."""
+        return {
+            key: path
+            for key, path in self._files.items()
+            if key not in self._active and key not in self._errors
+        }
 
     def _finished(self, result: DragImage) -> None:
         self._active.pop(result.key, None)

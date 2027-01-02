@@ -13,6 +13,7 @@ from functools import lru_cache
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .lan import link
@@ -63,6 +64,7 @@ class Session:
         self.dest = 0
         self.number = 0
         self.key = None
+        self._cipher = None
         self.messages = asyncio.Queue(maxsize=96)
         self.inline = None
         self.peer_name = "小米设备"
@@ -99,9 +101,9 @@ class Session:
 
     def logical(self, kind, data):
         payload = message({1: kind, kind + 1: data})
-        if self.key:
-            payload = protect(self.key, payload)
-        frame = {1: 1, 2: self.dest, 3: self.number, 4: int(bool(self.key)), 5: payload}
+        if self._cipher is not None:
+            payload = protect(self._cipher, payload)
+        frame = {1: 1, 2: self.dest, 3: self.number, 4: int(self._cipher is not None), 5: payload}
         self.control.send(_wrap(17, message({2: {1: frame}})))
 
     async def expect(self, kind):
@@ -109,9 +111,9 @@ class Session:
         self.number = self.number or frame.num(3)
         require(0 < self.number == frame.num(3) < 2**32)
         self.dest = frame.num(1)
-        require(frame.num(4, 0) == int(bool(self.key)))
+        require(frame.num(4, 0) == int(self._cipher is not None))
         body = frame.raw(5)
-        plain = Fields(read_protected(self.key, body) if self.key else body)
+        plain = Fields(read_protected(self._cipher, body) if self._cipher is not None else body)
         require(plain.num(1) == kind, "对方结束了连接或不支持所有人可见")
         return plain.child(kind + 1)
 
@@ -140,6 +142,7 @@ class Session:
         if not initiator:
             self.logical(6, packet)
         self.key = HKDF(hashes.SHA256(), 32, _SALT, info).derive(secret)
+        self._cipher = AESGCM(self.key)
 
     async def handshake(self, outgoing, medium=128):
         if outgoing:
@@ -179,13 +182,13 @@ class Session:
     def tunnel(self, kind, data, *, lane=False):
         require(0 < self.dest < 2**32)
         header = bytes([self.dest & 255, 1]) if lane else bytes([self.dest & 255])
-        body = protect(self.key, _tunnel(kind, data))
+        body = protect(self._cipher or self.key, _tunnel(kind, data))
         self.control.send(_wrap(41 if lane else 33, header + body))
 
     async def proxy(self, kind):
         body = await self.next(33)
         require(len(body) > 1)
-        return _payload(read_protected(self.key, body[1:]), kind)
+        return _payload(read_protected(self._cipher or self.key, body[1:]), kind)
 
 
 @asynccontextmanager
@@ -229,19 +232,20 @@ class Inbox:
     def __init__(self, pipe, key):
         self.pipe = pipe
         self.key = key
+        self._cipher = AESGCM(key)
         self.serial = 0
 
     def post(self, kind, fields):
         packet = event(kind, {0: self.serial, **fields})
         self.serial += 1
-        body = protect(self.key, event(1, {0: packet}))
+        body = protect(self._cipher, event(1, {0: packet}))
         self.pipe.send(struct.pack(">HHI", 0x8258, len(body) + 8, 1) + body)
 
     async def read(self, kind):
         packet = await self.pipe.read()
         require(len(packet) >= 8 and packet[1] & 15 == 8)
         require(struct.unpack_from(">HI", packet, 2) == (len(packet), 1))
-        frame = Event(read_protected(self.key, packet[8:]), 1)
+        frame = Event(read_protected(self._cipher, packet[8:]), 1)
         return Event(frame.raw(0), kind)
 
 
@@ -249,7 +253,7 @@ class Inbox:
 async def receive_channel(s, net):
     raw = await asyncio.wait_for(s.next(41), 12)
     require(len(raw) >= 3 and raw[0] and raw[1] in (0, 1))
-    data = read_protected(s.key, raw[2:]) if raw[1] else raw[2:]
+    data = read_protected(s._cipher or s.key, raw[2:]) if raw[1] else raw[2:]
     setup = Fields(_payload(data, 2))
     request, key = setup.num(1), setup.raw(4)
     require(setup.num(2, 1) == 1 and len(key) == 32)

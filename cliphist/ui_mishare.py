@@ -8,22 +8,25 @@ import time
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
-from PySide6.QtCore import QBuffer, QIODevice, QSize, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon
+from PySide6.QtCore import (
+    QBuffer, QIODevice, QMimeData, QSize, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal,
+)
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QGuiApplication, QIcon, QImage
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
+    QAbstractButton, QApplication, QDialog, QFileDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
     QToolButton, QVBoxLayout, QWidget,
 )
 
-from .mishare.lan import discover, networks
+from .mishare.lan import _VIRTUAL_NIC_HINTS, discover, networks
 from .mishare.transfer import File, receive, send, validate
 from .mishare.wire import ShareError, require
 from .themes import dialog_styles, theme_colors
 from .ui_icons import control_icon, type_icon
 
 
-_DEVICE = 'ClipHist-' + secrets.token_hex(2).upper()
+_DEVICE = "ClipHist-" + secrets.token_hex(2).upper()
+_IMAGE_EXTS = frozenset((".png", ".jpg", ".jpeg", ".webp", ".bmp"))
 
 
 def _size(n):
@@ -34,7 +37,25 @@ def _size(n):
     return f"{n:.1f} TB"
 
 
-def _prepare(items):
+def _item_brief(item) -> str:
+    if item.item_type == "image":
+        return "截图"
+    if item.item_type == "files":
+        paths = item.file_paths or ()
+        if not paths:
+            return "文件"
+        name = Path(paths[0]).name or paths[0]
+        if len(name) > 12:
+            name = name[:11].rstrip() + "…"
+        return f"{name} +{len(paths) - 1}" if len(paths) > 1 else name
+    text = " ".join((item.text or "").split())
+    if not text:
+        return "内容"
+    return text[:12].rstrip() + "…" if len(text) > 12 else text
+
+
+def _prepare(items, cached_png_paths: dict[str, Path] | None = None):
+    from .models import content_fingerprint
     from .ui_panel import _qimage_from_dib
 
     files = []
@@ -48,11 +69,27 @@ def _prepare(items):
                     files.append(File.local(path))
                     paths.add(path)
         elif item.item_type == "image":
-            image = _qimage_from_dib(item.raw_bytes or b"")
-            buf = QBuffer()
-            buf.open(QIODevice.WriteOnly)
-            require(image is not None and image.save(buf, "PNG"), "无法读取这张图片，请重新复制")
-            data = bytes(buf.data())
+            reused_path = None
+            if cached_png_paths:
+                cand = cached_png_paths.get(content_fingerprint(item))
+                if cand is not None:
+                    try:
+                        if cand.is_file():
+                            reused_path = cand
+                    except OSError:
+                        reused_path = None
+            if reused_path is not None:
+                try:
+                    data = reused_path.read_bytes()
+                except OSError:
+                    reused_path = None
+            if reused_path is None:
+                image = _qimage_from_dib(item.raw_bytes or b"")
+                buf = QBuffer()
+                buf.open(QIODevice.WriteOnly)
+                # quality=75 produces lossless PNGs roughly 2x faster than Qt default compression.
+                require(image is not None and image.save(buf, "PNG", 75), "无法读取这张图片，请重新复制")
+                data = bytes(buf.data())
             files.append(File(f"截图-{i}.png", len(data), data))
         elif item.item_type in ("text", "html", "rtf") and item.text:
             data = item.text.encode("utf-8")
@@ -61,6 +98,18 @@ def _prepare(items):
             raise ShareError("所选内容无法发送，请选择文字、图片或本地文件")
     validate(files)
     return files
+
+
+def _is_sendable(item) -> bool:
+    if item is None:
+        return False
+    if item.item_type == "files":
+        return bool(item.file_paths)
+    if item.item_type == "image":
+        return bool(item.raw_bytes or item.raw_size)
+    if item.item_type in ("text", "html", "rtf"):
+        return bool(item.text)
+    return False
 
 
 class _Work(QThread):
@@ -72,6 +121,7 @@ class _Work(QThread):
         self.net = parent.network
         self.incoming = incoming
         self.items = [] if incoming else list(parent.items)
+        self.cached_png_paths = {} if incoming else dict(parent._cached_png_paths())
         self.label = parent.label
         self.folder = parent.folder
         self.task = None
@@ -118,7 +168,7 @@ class _Work(QThread):
         if self.incoming:
             return await receive(self.net, self.label, self.folder, self._confirm, self.notify)
 
-        files = _prepare(self.items)
+        files = _prepare(self.items, self.cached_png_paths)
         self.notify("files", files)
         self.choice = asyncio.get_running_loop().create_future()
         async with discover(self.net, lambda peers: self.notify("peers", peers)):
@@ -171,19 +221,32 @@ def _ellipsize(label, text, width):
 
 class ShareDialog(QDialog):
     """A visible window owns both directions. No receiver lives in the tray."""
+    became_idle = Signal()
 
-    def __init__(self, panel, items=()):
+    def __init__(self, panel, items=(), *, quick_target: str = "", pick_on_open: bool = False):
         super().__init__(panel)
         self.setWindowTitle("小米互传")
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setProperty("frameless", True)
+        self.setAcceptDrops(True)
         self.setFixedWidth(464)
         self.label = _DEVICE
         self.folder = Path(QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)) / "ClipHist 互传"
         self.items = list(items)
+        self.quick_target = (quick_target or "").strip()
+        self._auto_sent = False
+        self._auto_close_at = 0.0
+        self._auto_close_left = 0
+        self._transfer_started = 0.0
+        self._available_networks = []
+        self._alt_network = None
+        self._drop_hover = False
         self.network = getattr(panel, "_share_network", None)
+        self._preferred_network_addr = getattr(panel, "_share_network_address", "") or ""
+        self._preferred_device = getattr(panel, "_share_device_name", "") or ""
+        self._preferred_device_host = getattr(panel, "_share_device_host", "") or ""
         self.workers = {}
         self.phase = "idle"
         self.pending = None
@@ -205,6 +268,38 @@ class ShareDialog(QDialog):
         self.clock.start()
         QApplication.instance().aboutToQuit.connect(self._shutdown)
         self._refresh()
+        if pick_on_open and not self.items:
+            QTimer.singleShot(0, self._pick)
+
+    def _cached_png_paths(self) -> dict[str, Path]:
+        parent = self.parent()
+        store = getattr(parent, "_image_drag_store", None) if parent is not None else None
+        if store is None:
+            return {}
+        if hasattr(store, "ready_png_paths"):
+            return store.ready_png_paths()
+        files = getattr(store, "_files", None)
+        return files if isinstance(files, dict) else {}
+
+    def _latest_clipboard_item(self):
+        parent = self.parent()
+        if parent is None:
+            return None
+        getter = getattr(parent, "_get_latest_clipboard_item", None)
+        if callable(getter):
+            try:
+                cand = getter()
+                if _is_sendable(cand):
+                    return cand
+            except Exception:
+                pass
+        items = getattr(parent, "_all_items", None)
+        if not items:
+            return None
+        for item in items[:5]:
+            if _is_sendable(item):
+                return item
+        return None
 
     def _icon(self, key, color="accent", size=20):
         label = _label()
@@ -216,9 +311,12 @@ class ShareDialog(QDialog):
         c = self.colors
         self.setStyleSheet(dialog_styles(theme) + f"""
             QFrame#shareCard {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 14px; }}
+            QFrame#shareCard[dropActive="true"] {{ border: 2px dashed {c['accent']}; background: {c['hover']}; }}
             QLabel#brand {{ color: {c['text']}; font-size: 16px; font-weight: 600; }}
             QLabel#heading {{ color: {c['text']}; font-size: 20px; font-weight: 600; }}
             QLabel#strong {{ font-weight: 600; }}
+            QLabel#preferredBadge {{ background: {c['selection']}; color: {c['accent']};
+                font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px; }}
             QLabel#minor, QLabel#foot {{ color: {c['muted']}; font-size: 13px; }}
             QLabel#foot {{ font-size: 12px; }}
             QFrame#localDevice {{ background: {c['surface_alt']}; border-radius: 12px; }}
@@ -327,6 +425,7 @@ class ShareDialog(QDialog):
         self.listing.setTextElideMode(Qt.ElideMiddle)
         self.listing.setIconSize(QSize(18, 18))
         self.listing.setAccessibleName("传输文件")
+        self.listing.itemDoubleClicked.connect(self._open_listed_file)
         file_layout.addWidget(self.listing)
         root.addWidget(self.filebox)
 
@@ -335,6 +434,9 @@ class ShareDialog(QDialog):
         bar.setContentsMargins(0, 10, 0, 0)
         self.section = _label("发送到", "strong")
         bar.addWidget(self.section, 1)
+        self.switch_manual = _button("手动选设备", self._cancel_quick_target, "secondary")
+        self.switch_manual.hide()
+        bar.addWidget(self.switch_manual)
         self.refresh = _button("重新搜索", self._refresh, "secondary")
         self.refresh.setIcon(control_icon("refresh", c["accent"]))
         self.refresh.setIconSize(QSize(14, 14))
@@ -344,10 +446,18 @@ class ShareDialog(QDialog):
         self.devices.setWidgetResizable(True)
         self.devices.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         root.addWidget(self.devices)
+
         self.status = _label(style="minor")
         self.status.setWordWrap(True)
         self.status.setContentsMargins(0, 8, 0, 8)
         root.addWidget(self.status)
+
+        self.alt_net_btn = _button("", self._switch_alt_network, "secondary")
+        self.alt_net_btn.setIcon(control_icon("network", c["accent"]))
+        self.alt_net_btn.setIconSize(QSize(14, 14))
+        self.alt_net_btn.hide()
+        root.addWidget(self.alt_net_btn, 0, Qt.AlignLeft)
+
         self.progress = QProgressBar()
         self.progress.setFixedHeight(6)
         self.progress.setTextVisible(False)
@@ -360,10 +470,18 @@ class ShareDialog(QDialog):
         actions.setSpacing(10)
         self.pick = _button("选择文件发送", self._pick)
         self.pick.setIcon(control_icon("folder", c["accent"]))
+        self.send_latest = _button("发最新记录", self._send_latest)
+        self.send_latest.setIcon(control_icon("send", c["accent"]))
+        self.send_latest.hide()
+        self.copy_saved = _button("复制到剪贴板", self._copy_saved_files)
+        self.copy_saved.setIcon(control_icon("clipboard", c["accent"]))
+        self.copy_saved.hide()
         self.cancel = _button("取消", self._cancel)
         self.action = _button("完成", self._go, "settingsBtnPrimary")
         self.action.setMinimumWidth(90)
         actions.addWidget(self.pick)
+        actions.addWidget(self.send_latest)
+        actions.addWidget(self.copy_saved)
         self.confirm_note = _label("接收文件前需确认", "minor")
         actions.addWidget(self.confirm_note)
         actions.addStretch()
@@ -390,11 +508,206 @@ class ShareDialog(QDialog):
         bottom.addLayout(footer)
         root.addWidget(self.footer)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        parent = self.parentWidget()
+        if parent is None or not parent.isVisible():
+            cursor = QCursor.pos()
+            screen = QGuiApplication.screenAt(cursor) or QGuiApplication.primaryScreen()
+            if screen is None:
+                return
+            area = screen.availableGeometry()
+            cx = area.left() + (area.width() - self.width()) // 2
+            cy = area.top() + (area.height() - self.height()) // 2
+            self.move(
+                max(area.left(), min(cx, area.right() - self.width() + 1)),
+                max(area.top(), min(cy, area.bottom() - self.height() + 1)),
+            )
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            focused = self.focusWidget()
+            if isinstance(focused, QAbstractButton) and focused.isVisible() and focused.isEnabled():
+                focused.click()
+                return
+            if self.phase == "search" and self.targets:
+                self._send(self.targets[0])
+                return
+            if self.phase == "sent":
+                self.reject()
+                return
+        super().keyPressEvent(event)
+
     def mousePressEvent(self, event):
+        if self._auto_close_at > 0.0:
+            self._cancel_auto_close()
         if event.button() == Qt.LeftButton and event.position().y() < 62 and self.windowHandle():
             if self.windowHandle().startSystemMove():
                 return
         super().mousePressEvent(event)
+
+    def _can_accept_drop(self) -> bool:
+        return self.phase in ("idle", "sent", "saved", "error") and not self.pending
+
+    def _set_drop_active(self, active: bool) -> None:
+        if self._drop_hover == active:
+            return
+        self._drop_hover = active
+        self.card.setProperty("dropActive", active)
+        self.card.style().unpolish(self.card)
+        self.card.style().polish(self.card)
+
+    @staticmethod
+    def _local_drop_paths(mime: QMimeData) -> list[str]:
+        if not mime.hasUrls():
+            return []
+        paths: list[str] = []
+        for u in mime.urls():
+            if not u.isLocalFile():
+                continue
+            raw = u.toLocalFile()
+            try:
+                if Path(raw).is_file():
+                    paths.append(raw)
+            except OSError:
+                continue
+        return paths
+
+    def dragEnterEvent(self, event):
+        if self._can_accept_drop() and self._local_drop_paths(event.mimeData()):
+            self._cancel_auto_close()
+            self._set_drop_active(True)
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._set_drop_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self._set_drop_active(False)
+        if not self._can_accept_drop():
+            event.ignore()
+            return
+        paths = self._local_drop_paths(event.mimeData())
+        if not paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        from .models import ClipboardItem
+        self.items = [ClipboardItem(ClipboardItem.now_utc(), "files", file_paths=tuple(paths))]
+        self.quick_target = self._preferred_device
+        self._auto_sent = False
+        self._refresh()
+
+    def _cancel_auto_close(self):
+        if self._auto_close_at > 0.0 or self._auto_close_left > 0:
+            self._auto_close_at = 0.0
+            self._auto_close_left = 0
+            if self.phase == "sent" and self.chosen is not None:
+                self.hint.setText(f"{self.chosen.name} 已接收")
+
+    def _cancel_quick_target(self):
+        self.quick_target = ""
+        self.switch_manual.hide()
+        if self.phase == "search":
+            self._status("" if self.targets else "正在搜索设备…")
+
+    def _open_listed_file(self, row_item: QListWidgetItem):
+        if self.phase != "saved" or self.saved is None:
+            return
+        name = row_item.toolTip()
+        if not name:
+            return
+        target = self.saved / name
+        try:
+            exists = target.is_file()
+        except OSError:
+            exists = False
+        if exists:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _copy_saved_files(self):
+        if self.phase != "saved" or self.saved is None or not self.offer_files:
+            return
+        paths: list[Path] = []
+        for f in self.offer_files:
+            candidate = self.saved / f.name
+            try:
+                if candidate.is_file():
+                    paths.append(candidate)
+            except OSError:
+                continue
+        if not paths:
+            self._status("文件已移动或删除，无法复制。")
+            return
+        clipboard = QApplication.clipboard()
+        if len(paths) == 1:
+            p = paths[0]
+            ext = p.suffix.lower()
+            if ext in _IMAGE_EXTS:
+                try:
+                    img = QImage(str(p))
+                except Exception:
+                    img = QImage()
+                if not img.isNull():
+                    mime = QMimeData()
+                    mime.setImageData(img)
+                    mime.setUrls([QUrl.fromLocalFile(str(p))])
+                    clipboard.setMimeData(mime)
+                    self._mark_copied()
+                    return
+            if ext == ".txt":
+                try:
+                    if p.stat().st_size <= 512 * 1024:
+                        clipboard.setText(p.read_text(encoding="utf-8"))
+                        self._mark_copied()
+                        return
+                except (OSError, UnicodeDecodeError):
+                    pass
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+        clipboard.setMimeData(mime)
+        self._mark_copied()
+
+    def _mark_copied(self):
+        self.copy_saved.setText("已复制")
+        self.copy_saved.setIcon(control_icon("success", self.colors["online"]))
+
+    def _copy_saved_label(self) -> str:
+        if len(self.offer_files) == 1:
+            ext = Path(self.offer_files[0].name).suffix.lower()
+            if ext in _IMAGE_EXTS:
+                return "复制图片"
+            if ext == ".txt":
+                return "复制文字"
+        return "复制文件"
+
+    def _send_latest(self):
+        latest = self._latest_clipboard_item()
+        if latest is None or self.phase in ("confirm", "receiving", "sending"):
+            return
+        self._cancel_auto_close()
+        self.items = [latest]
+        self.quick_target = self._preferred_device
+        self._auto_sent = False
+        self._refresh()
+
+    def _remember_share_prefs(self, device_name: str = "", device_host: str = "", network_addr: str = "") -> None:
+        if device_name:
+            self._preferred_device = device_name
+        if device_host:
+            self._preferred_device_host = device_host
+        if network_addr:
+            self._preferred_network_addr = network_addr
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "_update_share_prefs"):
+            parent._update_share_prefs(
+                self._preferred_device,
+                self._preferred_network_addr,
+                self._preferred_device_host,
+            )
 
     def _headline(self, icon, title, hint):
         home = self.phase == "idle"
@@ -418,46 +731,120 @@ class ShareDialog(QDialog):
     def _show_files(self, files):
         self.filebox.setVisible(bool(files))
         self.listing.clear()
+        clickable = self.phase == "saved"
         for f in files:
             ext = Path(f.name).suffix.lower()
-            kind = "image" if ext in (".png", ".jpg", ".webp", ".jpeg") else "text" if ext == ".txt" else "file"
+            kind = "image" if ext in _IMAGE_EXTS else "text" if ext == ".txt" else "file"
             row = QListWidgetItem(control_icon(kind, self.colors["accent"]), f"{f.name}    ·    {_size(f.size)}")
             row.setToolTip(f.name)
             self.listing.addItem(row)
+        self.listing.setCursor(Qt.PointingHandCursor if clickable else Qt.ArrowCursor)
         self.listing.setFixedHeight(min(len(files), 4) * max(30, self.listing.sizeHintForRow(0)))
         self.listing.setFocusPolicy(Qt.StrongFocus if len(files) > 4 else Qt.NoFocus)
 
+    def _ordered_peers(self, peers):
+        pref = self._preferred_device
+        pref_host = self._preferred_device_host
+        if not pref:
+            return list(peers)
+        return sorted(
+            peers,
+            key=lambda p: (
+                p.name.casefold() != pref.casefold(),
+                bool(pref_host) and p.host != pref_host,
+                p.name != pref,
+            ),
+        )
+
+    def _can_auto_send_peer(self, peer) -> bool:
+        # In account-free mode, only auto-send when the device matches the remembered IP
+        # or we are on our own Windows Mobile Hotspot (192.168.137.1).
+        if self.network is not None and self.network.address == "192.168.137.1":
+            return True
+        return bool(self._preferred_device_host and peer.host == self._preferred_device_host)
+
     def _show_peers(self, peers):
-        if peers and self.targets == peers and self.devices.widget() is not None:
+        ordered = self._ordered_peers(peers)
+        auto_guard_notice = ""
+        if self.phase == "search" and self.quick_target and ordered:
+            target_cf = self.quick_target.casefold()
+            matches = [p for p in ordered if p.name.casefold() == target_cf]
+            if len(matches) == 1:
+                matched = matches[0]
+                if self._can_auto_send_peer(matched):
+                    self.targets = ordered
+                    self._auto_sent = True
+                    self._send(matched)
+                    return
+                # Device name matched, but IP differs from last trusted address on shared LAN.
+                self.quick_target = ""
+                self.switch_manual.hide()
+                auto_guard_notice = f"发现「{matched.name}」({matched.host})，地址与上次不同，请核对后点击发送。"
+            elif len(matches) > 1:
+                self.quick_target = ""
+                self.switch_manual.hide()
+                auto_guard_notice = f"发现 {len(matches)} 台名为「{matches[0].name}」的设备，请核对地址后选择发送。"
+        if ordered and self.targets == ordered and self.devices.widget() is not None:
+            if auto_guard_notice:
+                self._status(auto_guard_notice)
             return
-        self.targets = peers
+        self.targets = ordered
+        self.alt_net_btn.hide()
         area = QWidget()
         area.setObjectName("targets")
         rows = QVBoxLayout(area)
         rows.setContentsMargins(0, 0, 0, 0)
         rows.setSpacing(0)
-        for peer in peers:
+        first_button = None
+        for peer in ordered:
             row = QHBoxLayout()
             row.setContentsMargins(0, 0, 4, 0)
             row.setSpacing(12)
             row.addWidget(self._icon("phone", "accent", 26))
             labels = QVBoxLayout()
             labels.setSpacing(2)
+            name_row = QHBoxLayout()
+            name_row.setContentsMargins(0, 0, 0, 0)
+            name_row.setSpacing(6)
             name = _label(style="strong")
-            _ellipsize(name, peer.name, 230)
-            labels.addWidget(name)
+            is_pref = bool(
+                self._preferred_device
+                and peer.name.casefold() == self._preferred_device.casefold()
+                and (not self._preferred_device_host or peer.host == self._preferred_device_host)
+            )
+            _ellipsize(name, peer.name, 190 if is_pref else 230)
+            name_row.addWidget(name)
+            if is_pref:
+                badge = _label("常用", "preferredBadge")
+                name_row.addWidget(badge)
+            name_row.addStretch(1)
+            labels.addLayout(name_row)
             labels.addWidget(_label(peer.host, "minor"))
             row.addLayout(labels, 1)
             button = _button("发送", lambda checked=False, p=peer: self._send(p), "settingsBtnPrimary")
             button.setAccessibleName(f"发送到 {peer.name}，{peer.host}")
             button.setIcon(control_icon("send", self.colors["accent_text"]))
+            if first_button is None:
+                first_button = button
             row.addWidget(button)
             rows.addLayout(row)
-        area.setMinimumHeight(64 * len(peers))
+        area.setMinimumHeight(64 * len(ordered))
         self.devices.setWidget(area)
-        self.devices.setFixedHeight(64 * min(3, len(peers)))
-        self.devices.setVisible(bool(peers))
-        self._status("" if peers else "正在搜索设备…")
+        self.devices.setFixedHeight(64 * min(3, len(ordered)))
+        self.devices.setVisible(bool(ordered))
+        if first_button is not None and not self.quick_target:
+            first_button.setFocus()
+        if auto_guard_notice:
+            self._status(auto_guard_notice)
+        elif ordered:
+            if self.quick_target:
+                self._status(f"正在等待「{self.quick_target}」，也可直接点上方设备发送。")
+            else:
+                self._status("")
+        else:
+            self._status(
+                f"正在连接「{self.quick_target}」并自动发送…" if self.quick_target else "正在搜索设备…"
+            )
         self._resize()
 
     def _resize(self):
@@ -465,7 +852,10 @@ class ShareDialog(QDialog):
         self.card.layout().activate()
         self.adjustSize()
         if self.isVisible():
-            bounds = self.screen().availableGeometry()
+            screen = self.screen() or QGuiApplication.primaryScreen()
+            if screen is None:
+                return
+            bounds = screen.availableGeometry()
             rect = self.geometry()
             rect.moveCenter(center)
             self.move(max(bounds.left(), min(rect.left(), bounds.right() - rect.width())),
@@ -479,9 +869,26 @@ class ShareDialog(QDialog):
                 primary="", secondary="", pick=""):
         self.phase = phase
         self.targets = []
+        self.alt_net_btn.hide()
         home = phase == "idle"
         self.footer.setVisible(not home)
-        self.confirm_note.setVisible(home)
+        latest = self._latest_clipboard_item() if home else None
+        if latest is not None:
+            self.send_latest.setText(f"发最新：{_item_brief(latest)}")
+            target_tip = f"一键发给 {self._preferred_device}" if self._preferred_device else "发送最近一条剪贴板记录"
+            self.send_latest.setToolTip(target_tip)
+            self.send_latest.show()
+            self.confirm_note.hide()
+        else:
+            self.send_latest.hide()
+            self.confirm_note.setVisible(home)
+        if phase == "saved" and self.saved is not None and self.offer_files:
+            self.copy_saved.setText(self._copy_saved_label())
+            self.copy_saved.setIcon(control_icon("clipboard", self.colors["accent"]))
+            self.copy_saved.setToolTip("复制到剪贴板，可直接 Ctrl+V 粘贴")
+            self.copy_saved.show()
+        else:
+            self.copy_saved.hide()
         self.status.setContentsMargins(0, 14 if home else 8, 0, 2 if home else 8)
         self.action.setIcon(control_icon("send", self.colors["accent_text"]) if home else QIcon())
         self.action.setToolTip("")
@@ -493,8 +900,9 @@ class ShareDialog(QDialog):
             self._status(status)
         self.progress.hide()
         self.device_bar.setVisible(phase == "search")
+        self.switch_manual.setVisible(phase == "search" and bool(self.quick_target))
         self.devices.hide()
-        self.buttons.setVisible(bool(primary or secondary or pick))
+        self.buttons.setVisible(bool(primary or secondary or pick or self.send_latest.isVisible() or self.copy_saved.isVisible()))
         for btn, text in ((self.action, primary), (self.cancel, secondary), (self.pick, pick)):
             btn.setVisible(bool(text))
             btn.setText(text)
@@ -502,11 +910,28 @@ class ShareDialog(QDialog):
         self._tick()
         self._resize()
 
+    def _find_alt_network(self):
+        for net in self._available_networks:
+            if net == self.network:
+                continue
+            if net.address == "192.168.137.1":
+                return net
+            if not any(h in net.name.lower() for h in _VIRTUAL_NIC_HINTS):
+                return net
+        return None
+
+    def _switch_alt_network(self):
+        if self._alt_network is not None:
+            self._refresh(selected=self._alt_network)
+
     def _refresh(self, checked=False, *, selected=None):
         # A network change must not leave a receiver active on the old subnet.
         self.load_timer.stop()
+        self._auto_close_at = 0.0
+        self._auto_close_left = 0
         if selected is not None:
             self.network = selected
+            self._remember_share_prefs(network_addr=selected.address)
         if self.workers:
             self.pending = "refresh"
             self._screen("refresh", status="正在刷新设备…")
@@ -517,8 +942,13 @@ class ShareDialog(QDialog):
             available = networks()
         except OSError:
             available = []
+        self._available_networks = available
         if self.network not in available:
-            self.network = available[0] if available else None
+            if self._preferred_network_addr:
+                self.network = next((n for n in available if n.address == self._preferred_network_addr), None)
+            if self.network not in available:
+                self.network = available[0] if available else None
+        self._alt_network = self._find_alt_network()
         self.menu.clear()
         for net in available:
             label = "移动热点" if net.address == "192.168.137.1" else net.name
@@ -558,9 +988,9 @@ class ShareDialog(QDialog):
 
     def _home_hint(self):
         if self.visible_until <= time.monotonic():
-            self._status("手机暂时无法发现本机，仍可从电脑发送文件。")
+            self._status("手机暂时无法发现本机，仍可从电脑拖入或选择文件发送。")
         elif self.advertised:
-            self._status("手机分享文件时，点「小米互传」再选择上方电脑。")
+            self._status("手机分享文件时选上方电脑；也可直接把电脑文件拖到此窗口发送。")
         else:
             self._status("手机可连同一路由器，也可以连电脑热点。")
 
@@ -581,9 +1011,14 @@ class ShareDialog(QDialog):
 
     def _pick(self):
         from .models import ClipboardItem
+        self._cancel_auto_close()
         paths, _ = QFileDialog.getOpenFileNames(self, "选择要发送的文件")
         if paths and self.phase not in ("confirm", "receiving"):
             self.items = [ClipboardItem(ClipboardItem.now_utc(), "files", file_paths=tuple(paths))]
+            # Manual file picking inside ShareDialog keeps device selection explicit so users
+            # can easily send to a different phone without racing auto-send.
+            self.quick_target = ""
+            self._auto_sent = False
             self._refresh()
 
     def _launch(self, incoming):
@@ -599,8 +1034,23 @@ class ShareDialog(QDialog):
             self._launch(True)
 
     def _tick(self):
+        if self.phase == "sent" and self._auto_close_at > 0.0:
+            left = math.ceil(self._auto_close_at - time.monotonic())
+            if left <= 0:
+                self._auto_close_at = 0.0
+                self._auto_close_left = 0
+                self.reject()
+                return
+            self._auto_close_left = left
+            if self.chosen is not None:
+                self.hint.setText(f"{self.chosen.name} 已接收 · {left} 秒后自动关闭")
         if self.phase == "search" and not self.targets and time.monotonic() - self.search_started >= 4:
             self._status("请在手机上打开「小米互传」，设为「所有人可见」。仍找不到手机时，请检查右上角的网络。")
+            if self._alt_network is not None and not self.alt_net_btn.isVisible():
+                alt_name = "移动热点" if self._alt_network.address == "192.168.137.1" else self._alt_network.name
+                self.alt_net_btn.setText(f"切换到「{alt_name}」重试")
+                self.alt_net_btn.show()
+                self._resize()
         previous = self.remaining
         self.remaining = max(0, math.ceil(self.visible_until - time.monotonic()))
         busy = self.phase in ("sending", "confirm", "receiving", "refresh", "declining")
@@ -661,6 +1111,7 @@ class ShareDialog(QDialog):
             if self.phase in ("sending", "receiving", "confirm") or time.monotonic() >= self.visible_until:
                 worker.answer(False)
                 return
+            self._cancel_auto_close()
             name, host, files = value
             self.offer_files = files
             self.load_timer.stop()
@@ -675,7 +1126,8 @@ class ShareDialog(QDialog):
         elif kind == "files" and self.phase == "prepare":
             self.files = value
             self.search_started = time.monotonic()
-            self._screen("search", files=value, status="正在搜索设备…")
+            search_msg = f"正在连接「{self.quick_target}」并自动发送…" if self.quick_target else "正在搜索设备…"
+            self._screen("search", files=value, status=search_msg)
         elif kind == "peers" and self.phase == "search":
             self._show_peers(value)
         elif kind == "status" and (not worker.incoming or self.phase in ("idle", "receiving")):
@@ -684,12 +1136,17 @@ class ShareDialog(QDialog):
             done, total = value
             self.progress.show()
             self.progress.setValue(done * 1000 // max(1, total))
-            self._status(f"{_size(done)} / {_size(total)}")
+            elapsed = max(0.05, time.monotonic() - self._transfer_started) if self._transfer_started else 0.0
+            if elapsed > 0.15 and done > 0:
+                self._status(f"{_size(done)} / {_size(total)}  ·  {_size(done / elapsed)}/s")
+            else:
+                self._status(f"{_size(done)} / {_size(total)}")
 
     def _send(self, peer):
         if self.phase != "search" or peer not in self.targets or self.pending:
             return
         self.chosen = peer
+        self._transfer_started = time.monotonic()
         if "receive" in self.workers:
             self.workers["receive"].stop()
             self.advertised = False
@@ -698,6 +1155,7 @@ class ShareDialog(QDialog):
         self.workers["send"].answer(peer)
 
     def _go(self):
+        self._cancel_auto_close()
         if self.phase == "idle":
             self._pick()
         elif self.phase == "saved":
@@ -708,11 +1166,13 @@ class ShareDialog(QDialog):
         elif self.phase == "error":
             self._refresh()
         elif self.phase == "confirm":
+            self._transfer_started = time.monotonic()
             self._screen("receiving", title="正在接收", hint="请保持网络连接。", files=self.offer_files,
                          status="等待手机发送…", secondary="取消接收")
             self.workers["receive"].answer(True)
 
     def _cancel(self):
+        self._cancel_auto_close()
         if self.phase == "confirm":
             self.phase = "declining"
             self.action.setEnabled(False)
@@ -755,23 +1215,61 @@ class ShareDialog(QDialog):
                 return
             if incoming:
                 self.items = []
+            self._auto_sent = False
             self._screen("error", title="接收未完成" if incoming else "发送未完成",
                          hint=result, primary="重试", secondary="关闭")
         elif state == "saved":
             self.saved = result
             self.items = []
             self.files = []
+            saved_paths: list[str] = []
+            for f in self.offer_files:
+                candidate = result / f.name
+                try:
+                    if candidate.is_file():
+                        saved_paths.append(str(candidate))
+                except OSError:
+                    continue
+            added_to_history = False
+            parent = self.parent()
+            if saved_paths and parent is not None and hasattr(parent, "_notify_share_received"):
+                added_to_history = bool(parent._notify_share_received(saved_paths))
+            saved_hint = (
+                "已保存到「下载 / ClipHist 互传」并加入最近记录，双击文件可直接打开。"
+                if added_to_history
+                else "已保存到「下载 / ClipHist 互传」，双击文件可直接打开。"
+            )
             self._screen("saved", icon="success", title="接收完成",
-                         hint="文件已保存到「下载 / ClipHist 互传」。", files=self.offer_files,
+                         hint=saved_hint, files=self.offer_files,
                          primary="打开文件夹", secondary="完成")
         elif state == "sent":
             self.items = []
-            self._screen("sent", icon="success", title="发送成功", hint=f"{self.chosen.name} 已接收",
+            self.quick_target = ""
+            if self.chosen is not None:
+                self._remember_share_prefs(
+                    device_name=self.chosen.name,
+                    device_host=self.chosen.host,
+                    network_addr=self.network.address if self.network else "",
+                )
+            if self._auto_sent:
+                self._auto_close_at = time.monotonic() + 3.0
+                self._auto_close_left = 3
+                hint_text = f"{self.chosen.name} 已接收 · 3 秒后自动关闭"
+            else:
+                self._auto_close_at = 0.0
+                self._auto_close_left = 0
+                hint_text = f"{self.chosen.name} 已接收"
+            self._auto_sent = False
+            self._screen("sent", icon="success", title="发送成功", hint=hint_text,
                          files=self.files, primary="完成", pick="继续发送")
             self.files = []
         self._listen()
+        if self.phase in ("idle", "sent", "saved", "error") and not self.pending:
+            self.became_idle.emit()
 
     def reject(self):
+        self._auto_close_at = 0.0
+        self._auto_close_left = 0
         self.load_timer.stop()
         self.clock.stop()
         if self.workers:

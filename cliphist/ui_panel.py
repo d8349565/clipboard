@@ -26,7 +26,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QFont, QColor, QCursor, QDrag, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QBrush, QFont, QFontMetrics, QColor, QCursor, QDrag, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractButton,
@@ -151,6 +151,7 @@ _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
             ("Esc", "隐藏面板。"),
             ("Ctrl+F", "聚焦搜索框。"),
             ("Alt+F", "切换收藏状态。在提示词页切换置顶状态。"),
+            ("Alt+S", "用小米互传发送所选内容（已记住常用手机时一键直发）。"),
             ("Ctrl+1 / 2 / 3", "分别打开最近记录、收藏、提示词。"),
             ("Tab / Shift+Tab", "前后切换标签页。也可用 Ctrl+Tab，F6 或 Shift+F6 移动控件焦点。"),
             ("空格", "列表获得焦点时，打开 / 关闭选中内容的小窗预览。"),
@@ -185,6 +186,16 @@ _HELP_SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
             ("开机自启", "勾选后在 Windows 启动文件夹创建快捷方式，开机自动运行。"),
             ("窗口大小", "可设置面板初始宽度（400–1600 px）和高度（440–1200 px），保存后立即生效。"),
             ("持久化存储", "托盘菜单「启用持久化」后，历史写入 SQLite 数据库，重启不丢失。"),
+        ],
+    ),
+    (
+        "share", "小米互传",
+        [
+            ("一键发给手机", "悬停记录点击右侧发送图标，或按 Alt+S。首次发送后自动记住常用手机和网络，下次一键直发并自动关闭。"),
+            ("文件右键直发", "在设置中开启「资源管理器文件右键菜单」后，可在文件夹里右键选中一个或多个文件，一键发给手机。"),
+            ("托盘快捷收发", "右键系统托盘可直接发送最新剪贴板记录、发本地文件，或一键开启接收，无需先打开面板。"),
+            ("拖入本地文件", "打开小米互传窗口后，可直接从资源管理器把文件拖进窗口立即发送。"),
+            ("收到即用", "手机发来文件后会自动加入「最近记录」方便随时复用或拖出，也可一键复制图片/文字/文件或双击直接打开。"),
         ],
     ),
     (
@@ -1009,6 +1020,13 @@ class _ClipItemDelegate(QStyledItemDelegate):
         "rtf": "RTF",
         "link": "链接",
     }
+    _PROMPT_KIND_MAP: dict[str, str] = {
+        "写作": "write",
+        "编程": "code",
+        "办公": "work",
+        "翻译": "translate",
+        "绘图": "palette",
+    }
 
     def __init__(
         self,
@@ -1019,23 +1037,30 @@ class _ClipItemDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self._load_blobs = load_blobs
         self._request_thumbnail = request_thumbnail
-        self._preview_cache: dict[int, str] = {}
-        self._secondary_cache: dict[int, str] = {}
+        self._preview_cache: dict[tuple, str] = {}
+        self._secondary_cache: dict[tuple, str] = {}
+        self._stamp_cache: dict[datetime, str] = {}
+        self._stamp_today = datetime.now().date()
+        self._stamp_day_checked = monotonic()
+        self._elide_cache: dict[tuple, str] = {}
+        self._font_key: tuple | None = None
+        self._fonts: dict[str, tuple[QFont, QFontMetrics]] = {}
         self._colors = theme_colors()
+        self._brushes: dict[str, QBrush] = {}
+        self._pens: dict[str, QPen] = {}
+        self._qcolors: dict[str, QColor] = {}
+        self._rebuild_color_cache()
 
     def clear_caches(self, keep_thumbnails: bool = False) -> None:
         """Clear text caches when items change."""
         self._preview_cache.clear()
         self._secondary_cache.clear()
+        self._elide_cache.clear()
 
     @staticmethod
-    def _cache_key(it: ClipboardItem) -> int:
-        # Avoid hashing large bytes payloads during paint (image/html/rtf items).
-        if it.db_id is not None:
-            return hash(("db", it.db_id))
-        if it._fingerprint:
-            return hash(("fp", it._fingerprint))
-        return id(it)
+    def _cache_key(it: ClipboardItem) -> tuple:
+        # Key by session-stable record_key and fingerprint so reused DB ids never collide.
+        return (it.record_key, it._fingerprint)
 
     def _cached_preview(self, it: ClipboardItem, max_len: int = 150) -> str:
         key = self._cache_key(it)
@@ -1059,8 +1084,74 @@ class _ClipItemDelegate(QStyledItemDelegate):
             self._secondary_cache.pop(next(iter(self._secondary_cache)))
         return val
 
+    def _rebuild_color_cache(self) -> None:
+        colors = self._colors
+        self._qcolors = {k: QColor(v) for k, v in colors.items()}
+        self._brushes = {k: QBrush(c) for k, c in self._qcolors.items()}
+        self._pens = {
+            "focus": QPen(self._qcolors["accent"], 1.5),
+            "outline": QPen(self._qcolors["outline"], 1),
+            "text": QPen(self._qcolors["text"]),
+            "muted": QPen(self._qcolors["muted"]),
+            "accent": QPen(self._qcolors["accent"]),
+        }
+
     def set_colors(self, colors: dict[str, str]) -> None:
         self._colors = colors
+        self._rebuild_color_cache()
+
+    def _ensure_fonts(self, base: QFont) -> dict[str, tuple[QFont, QFontMetrics]]:
+        key = (base.family(), base.pointSizeF(), base.pixelSize())
+        if key == self._font_key and self._fonts:
+            return self._fonts
+        self._font_key = key
+        self._elide_cache.clear()
+
+        def make(px: int, weight: QFont.Weight) -> tuple[QFont, QFontMetrics]:
+            f = QFont(base)
+            f.setPixelSize(px)
+            f.setWeight(weight)
+            return f, QFontMetrics(f)
+
+        self._fonts = {
+            "meta": make(12, QFont.Weight.Normal),
+            "title": make(14, QFont.Weight.Medium),
+            "prompt_title": make(15, QFont.Weight.DemiBold),
+            "sub": make(12, QFont.Weight.Normal),
+            "prompt_sub": make(13, QFont.Weight.Normal),
+        }
+        return self._fonts
+
+    def _cached_stamp(self, created_at: datetime) -> str:
+        now_m = monotonic()
+        if now_m - self._stamp_day_checked >= 30.0:
+            self._stamp_day_checked = now_m
+            today = datetime.now().date()
+            if today != self._stamp_today:
+                self._stamp_today = today
+                self._stamp_cache.clear()
+        cached = self._stamp_cache.get(created_at)
+        if cached is not None:
+            return cached
+        local = created_at.astimezone()
+        stamp = local.strftime("%H:%M" if local.date() == self._stamp_today else "%m-%d")
+        if len(self._stamp_cache) > 600:
+            self._stamp_cache.clear()
+        self._stamp_cache[created_at] = stamp
+        return stamp
+
+    def _elided(self, slot: str, text: str, width: int, fm: QFontMetrics) -> str:
+        if width <= 0 or not text:
+            return ""
+        key = (slot, width, text)
+        cached = self._elide_cache.get(key)
+        if cached is not None:
+            return cached
+        val = fm.elidedText(text, Qt.ElideRight, width)
+        if len(self._elide_cache) > 800:
+            self._elide_cache.clear()
+        self._elide_cache[key] = val
+        return val
 
     def paint(self, painter: QPainter, option, index):  # type: ignore[override]
         it: ClipboardItem | None = index.data(ROLE_ITEM)
@@ -1070,79 +1161,97 @@ class _ClipItemDelegate(QStyledItemDelegate):
         painter.save()
         rect = option.rect
         colors = self._colors
-        selected = bool(option.state & QStyle.State_Selected)
-        hovered = bool(option.state & QStyle.State_MouseOver)
-        focused = bool(option.state & QStyle.State_HasFocus)
+        brushes = self._brushes
+        pens = self._pens
+        state = option.state
+        selected = bool(state & QStyle.State_Selected)
+        hovered = bool(state & QStyle.State_MouseOver)
+        focused = bool(state & QStyle.State_HasFocus)
         prompt: Prompt | None = index.data(ROLE_PROMPT)
-        dpr = self.parent().devicePixelRatioF() if self.parent() is not None else 1.0
+        parent = self.parent()
+        dpr = parent.devicePixelRatioF() if parent is not None else 1.0
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
         if selected or hovered or focused:
-            if focused or selected:
-                painter.setPen(QPen(QColor(colors["accent" if focused else "outline"]), 1.5 if focused else 1))
-            painter.setBrush(QColor(colors["selection" if selected else "hover"]))
+            if focused:
+                painter.setPen(pens["focus"])
+            elif selected:
+                painter.setPen(pens["outline"])
+            painter.setBrush(brushes["selection" if selected else "hover"])
             painter.drawRoundedRect(rect.adjusted(1, 2, -2, -3), 10, 10)
             painter.setPen(Qt.NoPen)
+        mid = rect.center().y()
         if selected:
-            painter.setBrush(QColor(colors["accent"]))
-            painter.drawRoundedRect(QRect(rect.left() + 2, rect.center().y() - 12, 3, 26), 1.5, 1.5)
+            painter.setBrush(brushes["accent"])
+            painter.drawRoundedRect(QRect(rect.left() + 2, mid - 12, 3, 26), 1.5, 1.5)
 
-        tile = QRect(rect.left() + 14, rect.center().y() - 17, 36, 36)
-        thumb = self._image_thumb(it, 36) if it.item_type == "image" else None
+        tile = QRect(rect.left() + 14, mid - 17, 36, 36)
+        thumb = self._image_thumb(it, 36, dpr) if it.item_type == "image" else None
         if thumb is not None:
             clip = QPainterPath()
             clip.addRoundedRect(tile, 8, 8)
             painter.setClipPath(clip)
-            tw, th = thumb.width() / thumb.devicePixelRatio(), thumb.height() / thumb.devicePixelRatio()
+            tdpr = thumb.devicePixelRatio()
+            tw, th = thumb.width() / tdpr, thumb.height() / tdpr
             painter.drawPixmap(QPoint(int(tile.center().x() - tw / 2), int(tile.center().y() - th / 2)), thumb)
             painter.setClipping(False)
         else:
-            kind = it.display_type
-            if prompt:
-                kind = {"写作": "write", "编程": "code", "办公": "work", "翻译": "translate", "绘图": "palette"}.get(
-                    prompt.category, "prompt"
-                )
-            painter.setBrush(QColor(colors["key" if selected else "tile"]))
+            kind = self._PROMPT_KIND_MAP.get(prompt.category, "prompt") if prompt else it.display_type
+            painter.setBrush(brushes["key" if selected else "tile"])
             painter.drawRoundedRect(tile, 9, 9)
             icon = type_icon(kind, colors["accent" if selected else "icon"], 20, dpr)
             painter.drawPixmap(tile.topLeft() + QPoint(8, 8), icon)
 
         left = tile.right() + 13
-        right = rect.right() - 46
+        show_inline_send = hovered or selected
+        right = rect.right() - (76 if show_inline_send else 46)
         width = max(0, right - left)
-        mid = rect.center().y()
-        font = QFont(option.font)
-        font.setPixelSize(12)
-        painter.setFont(font)
-        painter.setPen(QColor(colors["muted"]))
+        fonts = self._ensure_fonts(option.font)
+        meta_font, meta_fm = fonts["meta"]
+        painter.setFont(meta_font)
         if prompt:
-            category = painter.fontMetrics().elidedText(prompt.category, Qt.ElideRight, min(108, width // 3))
-            meta_width = painter.fontMetrics().horizontalAdvance(category) + 14
+            cat_limit = min(108, width // 3)
+            category = self._elided("cat", prompt.category, cat_limit, meta_fm)
+            meta_width = meta_fm.horizontalAdvance(category) + 14
             tag = QRect(right - meta_width, mid - 10, meta_width, 22)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(colors["key" if selected else "surface_alt"]))
+            painter.setBrush(brushes["key" if selected else "surface_alt"])
             painter.drawRoundedRect(tag, 5, 5)
-            painter.setPen(QColor(colors["accent" if selected else "muted"]))
+            painter.setPen(pens["accent" if selected else "muted"])
             painter.drawText(tag, Qt.AlignCenter, category)
         else:
-            created = it.created_at.astimezone()
-            stamp = created.strftime("%H:%M" if created.date() == datetime.now().date() else "%m-%d")
+            painter.setPen(pens["muted"])
+            stamp = self._cached_stamp(it.created_at)
             meta_width = 42
             painter.drawText(QRect(right - meta_width, mid - 10, meta_width, 22), Qt.AlignRight | Qt.AlignVCenter, stamp)
+
         available = max(0, width - meta_width - 12)
-        title = str(index.data(ROLE_TITLE) or self._cached_preview(it, 150))
-        font.setPixelSize(15 if prompt else 14)
-        font.setWeight(QFont.Weight.DemiBold if prompt else QFont.Weight.Medium)
-        painter.setFont(font)
-        painter.setPen(QColor(colors["text"]))
+        title = index.data(ROLE_TITLE)
+        if not title:
+            title = self._cached_preview(it, 150)
+        title_key = "prompt_title" if prompt else "title"
+        title_font, title_fm = fonts[title_key]
+        painter.setFont(title_font)
+        painter.setPen(pens["text"])
         flags = Qt.AlignLeft | Qt.AlignVCenter
-        painter.drawText(QRect(left, mid - 22, available, 22), flags, painter.fontMetrics().elidedText(title, Qt.ElideRight, available))
-        font.setPixelSize(13 if prompt else 12)
-        font.setWeight(QFont.Weight.Normal)
-        painter.setFont(font)
-        painter.setPen(QColor(colors["muted"]))
-        subtitle = str(index.data(ROLE_SUBTITLE) or self._cached_secondary(it))
-        painter.drawText(QRect(left, mid + 3, available, 19), flags, painter.fontMetrics().elidedText(subtitle, Qt.ElideRight, available))
+        painter.drawText(QRect(left, mid - 22, available, 22), flags, self._elided(title_key, title, available, title_fm))
+
+        sub_key = "prompt_sub" if prompt else "sub"
+        sub_font, sub_fm = fonts[sub_key]
+        painter.setFont(sub_font)
+        painter.setPen(pens["muted"])
+        subtitle = index.data(ROLE_SUBTITLE)
+        if not subtitle:
+            subtitle = self._cached_secondary(it)
+        painter.drawText(QRect(left, mid + 3, available, 19), flags, self._elided(sub_key, subtitle, available, sub_fm))
+
+        if show_inline_send:
+            send_pill = QRect(rect.right() - 70, mid - 13, 26, 26)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(brushes["key" if selected else "tile"])
+            painter.drawRoundedRect(send_pill, 7, 7)
+            send_icon = type_icon("send", colors["accent"], 15, dpr)
+            painter.drawPixmap(QPoint(rect.right() - 64, mid - 7), send_icon)
 
         marked = prompt.pinned if prompt else bool(index.data(ROLE_IS_FAVORITE))
         ink = ("accent" if prompt else "star") if marked else "muted"
@@ -1153,18 +1262,9 @@ class _ClipItemDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):  # type: ignore[override]
         return QSize(80, 64 if index.data(ROLE_PROMPT) else 68)
 
-    def _image_thumb(self, it: ClipboardItem, size: int) -> QPixmap | None:
+    def _image_thumb(self, it: ClipboardItem, size: int, dpr: float = 1.0) -> QPixmap | None:
         if self._request_thumbnail is None:
             return None
-
-        # 按屏幕设备像素比渲染高清缩略图，避免在高 DPI 屏上被放大导致模糊。
-        dpr = 1.0
-        parent = self.parent()
-        if parent is not None:
-            try:
-                dpr = float(parent.devicePixelRatioF())
-            except Exception:
-                dpr = 1.0
         if dpr < 1.0:
             dpr = 1.0
         # Paint must stay allocation and decode free.  The panel callback only
@@ -1191,15 +1291,41 @@ class ClipPanel(QWidget):
         on_resize: Callable[[int, int], None] | None = None,
         blob_load_failed: Callable[[ClipboardItem], bool] | None = None,
         prompt_store: PromptStore | None = None,
+        theme: str = "system",
+        share_device_name: str = "",
+        share_device_host: str = "",
+        share_network_address: str = "",
+        on_share_prefs_changed: Callable[..., None] | None = None,
+        get_latest_clipboard_item: Callable[[], ClipboardItem | None] | None = None,
+        on_share_received: Callable[[list[str]], bool | None] | None = None,
     ) -> None:
         super().__init__()
         self._on_toggle_pause = on_toggle_pause
         self._on_resize = on_resize
+        self._share_device_name = (share_device_name or "").strip()
+        self._share_device_host = (share_device_host or "").strip()
+        self._share_network_address = (share_network_address or "").strip()
+        self._on_share_prefs_changed = on_share_prefs_changed
+        self._get_latest_clipboard_item = get_latest_clipboard_item
+        self._on_share_received = on_share_received
+        self._hover_zone: str = ""
+        self._pressed_inline_send: tuple[QListWidget, int] | None = None
         self._programmatic_resize = False
-        self._theme_mode = "system"
+        self._theme_mode = theme
+        self._applied_palette: dict[str, str] | None = None
+        self._my_pid = os.getpid()
         self._auto_paste = False
         self._ignore_star_release = False
         self._last_filter = ("", "all")
+        self._data_version = 0
+        self._last_filter_version = -1
+        self._fav_id_set: set[str] = set()
+        self._live_keys_dirty = False
+        self._prewarmed_grab = False
+        self._last_tab_label_state: tuple | None = None
+        self._last_paused_styled: bool | None = None
+        self._last_active_tab_styled: int | None = None
+        self._rendered_pages: list[list[tuple]] = [[], [], []]
         self._on_activate = on_activate
         self._on_clear = on_clear
         self._on_open_settings = on_open_settings
@@ -1541,6 +1667,13 @@ class ClipPanel(QWidget):
         self._selection_label.setObjectName("selectionLabel")
         toolbar.addWidget(self._selection_label)
         toolbar.addStretch(1)
+        self._btn_batch_send = QToolButton(self._batch_bar)
+        self._btn_batch_send.setObjectName("btnAction")
+        self._btn_batch_send.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._btn_batch_send.setIconSize(QSize(15, 15))
+        self._btn_batch_send.setText("发送")
+        self._btn_batch_send.clicked.connect(lambda: self._open_share(True, quick=True))
+        toolbar.addWidget(self._btn_batch_send)
         self._btn_top = QToolButton(self._batch_bar)
         self._btn_top.setObjectName("btnAction")
         self._btn_top.setText("移到最前")
@@ -1598,7 +1731,9 @@ class ClipPanel(QWidget):
         self._btn_send.setText("发送")
         self._btn_send.setAccessibleName("用小米互传发送所选内容")
         self._btn_send.setToolTip("用小米互传发送所选内容（Alt+S），手机也可向本机发送")
-        self._btn_send.clicked.connect(lambda: self._open_share(True))
+        self._btn_send.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._btn_send.customContextMenuRequested.connect(self._show_send_button_menu)
+        self._btn_send.clicked.connect(lambda: self._open_share(True, quick=True))
         for button in (self._btn_prompt, self._btn_send, self._btn_preview_mode):
             button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             button.setIconSize(QSize(17, 17))
@@ -1655,10 +1790,11 @@ class ClipPanel(QWidget):
             control.setCursor(Qt.PointingHandCursor)
         focus_order = (
             self._search, self._btn_more_types, self._btn_new_prompt, self._navigation,
-            self._categories.tabs, self._categories.manage, self._btn_top, self._btn_del_fav,
-            self._btn_del_history, *self._lists, self._btn_prev_page, self._btn_next_page,
-            self._btn_prompt, self._btn_send, self._btn_preview_mode, self._btn_activate, self._btn_pause,
-            self._btn_share, self._btn_settings, self._btn_more, self._btn_close,
+            self._categories.tabs, self._categories.manage, self._btn_batch_send, self._btn_top,
+            self._btn_del_fav, self._btn_del_history, *self._lists, self._btn_prev_page,
+            self._btn_next_page, self._btn_prompt, self._btn_send, self._btn_preview_mode,
+            self._btn_activate, self._btn_pause, self._btn_share, self._btn_settings,
+            self._btn_more, self._btn_close,
         )
         for first, second in zip(focus_order, focus_order[1:]):
             QWidget.setTabOrder(first, second)
@@ -1672,26 +1808,51 @@ class ClipPanel(QWidget):
         self._sync_status()
 
     def set_data(self, items: list[ClipboardItem], favorites: list[tuple[str, ClipboardItem]]) -> None:
+        prev_len = len(self._all_items)
+        favs_changed = favorites is not self._favorites
         self._all_items = items
         self._favorites = favorites
-        for widget in self._lists:
-            widget.itemDelegate().clear_caches(keep_thumbnails=True)
-        live_keys = {self._item_cache_key(item) for item in items}
-        live_keys.update(self._item_cache_key(item) for _, item in favorites)
-        self._live_keys = live_keys
-        self._row_text_cache = {key: value for key, value in self._row_text_cache.items() if key in live_keys}
-        self._search_cache = {key: value for key, value in self._search_cache.items() if key in live_keys}
-        self._visual_blob_waiting.intersection_update(live_keys)
-        self._visual_blob_pending.intersection_update(live_keys)
-        self._visual_blob_cache = OrderedDict(
-            (key, item) for key, item in self._visual_blob_cache.items() if key in live_keys
-        )
-        self._visual_blob_cache_bytes = sum(
-            len(item.raw_bytes or b"") + len(item.image_bytes or b"")
-            for item in self._visual_blob_cache.values()
-        )
+        self._data_version += 1
+        if favs_changed:
+            self._fav_id_set = {fid for fid, _ in favorites}
+        self._live_keys_dirty = True
+        # Prune text caches lazily to avoid O(N) rebuilds on every single copy event.
+        if (
+            len(self._row_text_cache) > 2048
+            or len(self._search_cache) > 2048
+            or (prev_len > 0 and len(items) == 0)
+            or self._visual_blob_waiting
+            or self._visual_blob_pending
+            or self._visual_blob_cache
+        ):
+            live_keys = self._ensure_live_keys()
+            if len(self._row_text_cache) > 2048 or (prev_len > 0 and len(items) == 0):
+                self._row_text_cache = {k: v for k, v in self._row_text_cache.items() if k in live_keys}
+            if len(self._search_cache) > 2048 or (prev_len > 0 and len(items) == 0):
+                self._search_cache = {k: v for k, v in self._search_cache.items() if k in live_keys}
+            if self._visual_blob_waiting:
+                self._visual_blob_waiting.intersection_update(live_keys)
+            if self._visual_blob_pending:
+                self._visual_blob_pending.intersection_update(live_keys)
+            if self._visual_blob_cache:
+                self._visual_blob_cache = OrderedDict(
+                    (key, item) for key, item in self._visual_blob_cache.items() if key in live_keys
+                )
+                self._visual_blob_cache_bytes = sum(
+                    len(item.raw_bytes or b"") + len(item.image_bytes or b"")
+                    for item in self._visual_blob_cache.values()
+                )
         if self.isVisible():
             self._apply_filter()
+
+    def _ensure_live_keys(self) -> set[tuple]:
+        if self._live_keys_dirty:
+            live_keys = {(item.record_key, item._fingerprint) for item in self._all_items}
+            if self._favorites:
+                live_keys.update((item.record_key, item._fingerprint) for _, item in self._favorites)
+            self._live_keys = live_keys
+            self._live_keys_dirty = False
+        return self._live_keys
 
     def prewarm(self) -> None:
         """Warm up native window handle, layout, font shaping, and SVG icon cache away from Alt+C."""
@@ -1701,7 +1862,7 @@ class ClipPanel(QWidget):
             self.winId()
         except Exception:
             pass
-        colors = theme_colors(self._theme_mode)
+        colors = self._colors
         dpr = self._image_dpr(self)
         for kind in ("text", "files", "link", "image", "html", "rtf"):
             type_icon(kind, colors["icon"], 20, dpr)
@@ -1710,8 +1871,10 @@ class ClipPanel(QWidget):
         if not self.isVisible():
             try:
                 self._apply_filter(reset_selection=True)
-                self.ensurePolished()
-                self.grab()
+                if not self._prewarmed_grab:
+                    self._prewarmed_grab = True
+                    self.ensurePolished()
+                    self.grab()
             except Exception:
                 pass
 
@@ -1740,7 +1903,7 @@ class ClipPanel(QWidget):
         return (item.record_key, item._fingerprint)
 
     def _is_live_item_key(self, key: tuple) -> bool:
-        return key in self._live_keys
+        return key in self._ensure_live_keys()
 
     def _cache_visual_blob(self, key: tuple, item: ClipboardItem) -> None:
         previous = self._visual_blob_cache.pop(key, None)
@@ -1847,6 +2010,8 @@ class ClipPanel(QWidget):
         self._visual_blob_waiting.clear()
         self._list_all.viewport().update()
         self._list_fav.viewport().update()
+        if self._share_dialog is not None and self._share_dialog.phase == "prepare":
+            self._share_dialog._load()
         if self._preview_open:
             self._update_preview(force=True)
         elif self._preview_popup.isVisible() and self._popup_item is not None:
@@ -1976,8 +2141,8 @@ class ClipPanel(QWidget):
         super().showEvent(event)
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
-        if self._share_dialog is not None:
-            self._share_dialog.reject()
+        # Keep an open ShareDialog independent when hiding the clipboard panel
+        # (e.g. opened from Explorer/tray or switching windows to drag files).
         self._auto_hide_timer.stop()
         self._focus_watch_timer.stop()
         self._was_active = False
@@ -2046,7 +2211,7 @@ class ClipPanel(QWidget):
         self._prev_mouse_down = mouse_down
 
         fg_pid = self._foreground_pid()
-        my_pid = os.getpid()
+        my_pid = self._my_pid
         if fg_pid == my_pid:
             self._was_active = True
         elif fg_pid is not None and self._was_active and not self._keep_open_after_favorite_drop:
@@ -2082,6 +2247,8 @@ class ClipPanel(QWidget):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._panel_closed = True
+        if self._share_dialog is not None:
+            self._share_dialog.reject()
         self._auto_hide_timer.stop()
         self._focus_watch_timer.stop()
         app = QApplication.instance()
@@ -2129,18 +2296,37 @@ class ClipPanel(QWidget):
             self._drag_pos = None
         super().mouseReleaseEvent(event)
 
+    @staticmethod
+    def _inline_send_rect(widget: QListWidget, widget_item: QListWidgetItem) -> QRect:
+        rect = widget.visualItemRect(widget_item)
+        mid = rect.center().y()
+        return QRect(rect.right() - 70, mid - 13, 26, 26)
+
     def eventFilter(self, obj, event):  # type: ignore[override]
         if obj is self._search and event.type() == QEvent.Type.Resize:
             self._sync_search_key()
+        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.LeftButton:
+            self._pressed_inline_send = None
+            if event.modifiers() == Qt.NoModifier:
+                for widget in self._lists:
+                    if obj is widget.viewport():
+                        pos = event.position().toPoint()
+                        widget_item = widget.itemAt(pos)
+                        if widget_item is not None and self._inline_send_rect(widget, widget_item).contains(pos):
+                            self._pressed_inline_send = (widget, widget.row(widget_item))
+                            return True
         if event.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick) and event.button() == Qt.LeftButton:
             if event.type() == QEvent.Type.MouseButtonRelease and self._ignore_star_release:
                 self._ignore_star_release = False
+                self._pressed_inline_send = None
                 if any(obj is widget.viewport() for widget in self._lists):
                     return True
             for widget in self._lists:
                 if obj is widget.viewport():
                     pos = event.position().toPoint()
-                    if pos.x() >= widget.viewport().width() - 44 and (widget is self._list_prompts or self._toggle_favorite is not None):
+                    vp_w = widget.viewport().width()
+                    if pos.x() >= vp_w - 44 and (widget is self._list_prompts or self._toggle_favorite is not None):
+                        self._pressed_inline_send = None
                         widget_item = widget.itemAt(pos)
                         if widget_item is not None:
                             if event.type() == QEvent.Type.MouseButtonDblClick:
@@ -2168,6 +2354,23 @@ class ClipPanel(QWidget):
                             else:
                                 self._toggle_item_favorite(widget_item.data(ROLE_ITEM))
                             return True
+                    else:
+                        pressed = self._pressed_inline_send
+                        self._pressed_inline_send = None
+                        widget_item = widget.itemAt(pos)
+                        if (
+                            widget_item is not None
+                            and event.modifiers() == Qt.NoModifier
+                            and self._inline_send_rect(widget, widget_item).contains(pos)
+                        ):
+                            if event.type() == QEvent.Type.MouseButtonDblClick:
+                                self._ignore_star_release = True
+                                return True
+                            if pressed == (widget, widget.row(widget_item)):
+                                item = widget_item.data(ROLE_ITEM)
+                                if item is not None:
+                                    self._open_share_items([item], quick=True)
+                                return True
 
         if (
             event.type() == QEvent.Type.InputMethod
@@ -2207,7 +2410,7 @@ class ClipPanel(QWidget):
                 self._search.selectAll()
                 return True
             if main_focus and key == Qt.Key_S and modifiers == Qt.AltModifier:
-                self._open_share(True)
+                self._open_share(True, quick=True)
                 return True
             if main_focus and key == Qt.Key_F and modifiers == Qt.AltModifier:
                 self._toggle_current_favorite()
@@ -2280,14 +2483,33 @@ class ClipPanel(QWidget):
         if event.type() in (QEvent.Type.MouseMove, QEvent.Type.Leave):
             for widget in self._lists:
                 if obj is widget.viewport():
-                    if (
-                        event.type() == QEvent.Type.MouseMove
-                        and event.modifiers() & Qt.ControlModifier
-                        and event.buttons() == Qt.NoButton
-                    ):
-                        self._preview_at_position(widget, event.position().toPoint())
-                    elif self._preview_hover:
-                        self._hide_preview_popup()
+                    if event.type() == QEvent.Type.MouseMove:
+                        pt = event.position().toPoint()
+                        vp_w = widget.viewport().width()
+                        if event.buttons() == Qt.NoButton:
+                            w_item = widget.itemAt(pt)
+                            if w_item is not None and self._inline_send_rect(widget, w_item).contains(pt):
+                                if self._hover_zone != "send":
+                                    self._hover_zone = "send"
+                                    tip = f"一键发给 {self._share_device_name}" if self._share_device_name else "用小米互传发送"
+                                    widget.viewport().setToolTip(tip)
+                            elif pt.x() >= vp_w - 44 and w_item is not None:
+                                if self._hover_zone != "star":
+                                    self._hover_zone = "star"
+                                    widget.viewport().setToolTip("置顶" if widget is self._list_prompts else "收藏 / 取消收藏")
+                            elif self._hover_zone:
+                                self._hover_zone = ""
+                                widget.viewport().setToolTip("")
+                        if event.modifiers() & Qt.ControlModifier and event.buttons() == Qt.NoButton:
+                            self._preview_at_position(widget, pt)
+                        elif self._preview_hover:
+                            self._hide_preview_popup()
+                    else:
+                        if self._hover_zone:
+                            self._hover_zone = ""
+                            widget.viewport().setToolTip("")
+                        if self._preview_hover:
+                            self._hide_preview_popup()
         if event.type() == QEvent.Type.KeyRelease and event.key() == Qt.Key_Control and self._preview_hover:
             self._hide_preview_popup()
         return super().eventFilter(obj, event)
@@ -2362,6 +2584,32 @@ class ClipPanel(QWidget):
         self._row_text_cache[cache_key] = val
         return val
 
+    def _populate_list_item(
+        self,
+        item: QListWidgetItem,
+        fid: str | None,
+        it: ClipboardItem,
+        favorite: bool,
+        prompt: Prompt | None,
+    ) -> None:
+        item.setData(ROLE_ITEM, it)
+        item.setData(ROLE_FAV_ID, fid)
+        item.setData(ROLE_IS_FAVORITE, favorite)
+        if prompt is not None:
+            item.setData(ROLE_PROMPT, prompt)
+            title, subtitle = prompt.title, _clean_preview(it)
+            if subtitle.startswith(title):
+                subtitle = subtitle[len(title):].strip() or f"{len(it.text or ''):,} 字"
+            description = ("已置顶，" if prompt.pinned else "") + f"{prompt.category}，{subtitle}"
+        else:
+            item.setData(ROLE_PROMPT, None)
+            title, subtitle = self._row_text(it)
+            description = subtitle
+        item.setData(ROLE_TITLE, title)
+        item.setData(ROLE_SUBTITLE, subtitle)
+        item.setData(Qt.AccessibleTextRole, title)
+        item.setData(Qt.AccessibleDescriptionRole, description)
+
     def _refresh_lists(self, preserve_selection: bool = True) -> None:
         active_tab = self._tabs.currentIndex()
         widget = self._current_list()
@@ -2387,77 +2635,169 @@ class ClipPanel(QWidget):
         elif active_tab == FAVORITES:
             page = [(fid, it, True, None) for fid, it in self._fav_filtered[span]]
         else:
-            fav_ids = {fid for fid, _ in self._favorites}
-            page = [
-                (None, it, self._fav_id_for_item(it, fav_ids) is not None, None)
-                for it in self._filtered_items[span]
-            ]
-        unchanged = widget.count() == len(page) and all(
-            widget.item(index).data(ROLE_ITEM) is it
-            and widget.item(index).data(ROLE_FAV_ID) == fid
-            and bool(widget.item(index).data(ROLE_IS_FAVORITE)) == favorite
-            and widget.item(index).data(ROLE_PROMPT) is prompt
-            for index, (fid, it, favorite, prompt) in enumerate(page)
+            fav_ids = self._fav_id_set
+            if fav_ids:
+                page = [
+                    (
+                        None,
+                        it,
+                        (it._fingerprint in fav_ids)
+                        if it._fingerprint is not None
+                        else (self._fav_id_for_item(it, fav_ids) is not None),
+                        None,
+                    )
+                    for it in self._filtered_items[span]
+                ]
+            else:
+                page = [(None, it, False, None) for it in self._filtered_items[span]]
+        existing_count = widget.count()
+        page_len = len(page)
+        prev_page = self._rendered_pages[active_tab]
+        mirror_valid = len(prev_page) == existing_count and (
+            existing_count == 0 or widget.item(0).data(ROLE_ITEM) is prev_page[0][1]
         )
+        if mirror_valid:
+            unchanged = existing_count == page_len and all(
+                a[1] is b[1] and a[0] == b[0] and a[2] == b[2] and a[3] is b[3]
+                for a, b in zip(prev_page, page)
+            )
+        else:
+            unchanged = existing_count == page_len and all(
+                widget.item(index).data(ROLE_ITEM) is it
+                and widget.item(index).data(ROLE_FAV_ID) == fid
+                and bool(widget.item(index).data(ROLE_IS_FAVORITE)) == favorite
+                and widget.item(index).data(ROLE_PROMPT) is prompt
+                for index, (fid, it, favorite, prompt) in enumerate(page)
+            )
         if unchanged:
-            if not preserve_selection and widget.count():
+            if not preserve_selection and existing_count:
                 widget.setCurrentRow(0, QItemSelectionModel.ClearAndSelect)
                 widget.scrollToTop()
         else:
             selected = {key(item) for item in widget.selectedItems()} if preserve_selection else set()
             current_key = key(widget.currentItem()) if preserve_selection else None
             old_row = widget.currentRow() if preserve_selection else 0
-            top_item = widget.itemAt(QPoint(4, 0))
-            anchor_key = key(top_item) if preserve_selection else None
+            bar_value = widget.verticalScrollBar().value()
+            top_item = widget.itemAt(QPoint(4, 0)) if (preserve_selection and bar_value > 0) else None
+            anchor_key = key(top_item) if top_item is not None else None
             anchor_offset = widget.visualItemRect(top_item).top() if top_item is not None else 0
+
+            # Fast path: single-item prepend at row 0 (the most common live clipboard update).
+            if mirror_valid:
+                is_single_prepend = (
+                    active_tab != PROMPTS
+                    and existing_count >= 1
+                    and page_len >= 2
+                    and existing_count >= page_len - 1
+                    and all(
+                        prev_page[i - 1][1] is page[i][1]
+                        and prev_page[i - 1][0] == page[i][0]
+                        and prev_page[i - 1][2] == page[i][2]
+                        for i in range(1, page_len)
+                    )
+                )
+            else:
+                is_single_prepend = (
+                    active_tab != PROMPTS
+                    and existing_count >= 1
+                    and page_len >= 2
+                    and existing_count >= page_len - 1
+                    and all(
+                        widget.item(i - 1).data(ROLE_ITEM) is page[i][1]
+                        and widget.item(i - 1).data(ROLE_FAV_ID) == page[i][0]
+                        and bool(widget.item(i - 1).data(ROLE_IS_FAVORITE)) == page[i][2]
+                        for i in range(1, page_len)
+                    )
+                )
             widget.setUpdatesEnabled(False)
             widget.blockSignals(True)
             try:
-                widget.clear()
-                current_row = None
-                anchor_item = None
-                for fid, it, favorite, prompt in page:
-                    item = QListWidgetItem()
-                    item.setData(ROLE_ITEM, it)
-                    item.setData(ROLE_FAV_ID, fid)
-                    item.setData(ROLE_IS_FAVORITE, favorite)
-                    if prompt is not None:
-                        item.setData(ROLE_PROMPT, prompt)
-                        title, subtitle = prompt.title, _clean_preview(it)
-                        if subtitle.startswith(title):
-                            subtitle = subtitle[len(title):].strip() or f"{len(it.text or ''):,} 字"
+                if is_single_prepend:
+                    if existing_count >= page_len:
+                        reused = widget.takeItem(page_len - 1)
                     else:
-                        title, subtitle = self._row_text(it)
-                    item.setData(ROLE_TITLE, title)
-                    item.setData(ROLE_SUBTITLE, subtitle)
-                    item.setData(Qt.AccessibleTextRole, title)
-                    description = subtitle
-                    if prompt is not None:
-                        description = ("已置顶，" if prompt.pinned else "") + f"{prompt.category}，{subtitle}"
-                    item.setData(Qt.AccessibleDescriptionRole, description)
-                    widget.addItem(item)
-                    item_key = key(item)
-                    if item_key in selected:
-                        item.setSelected(True)
-                    if item_key == current_key:
-                        current_row = widget.row(item)
-                    if item_key == anchor_key:
-                        anchor_item = item
-                if widget.count():
-                    row = current_row if current_row is not None else max(0, min(old_row, widget.count() - 1))
-                    widget.setCurrentRow(row, QItemSelectionModel.NoUpdate)
-                    if not widget.selectedItems():
-                        widget.currentItem().setSelected(True)
-                widget.doItemsLayout()
-                if anchor_item is not None:
-                    widget.scrollToItem(anchor_item, QAbstractItemView.PositionAtTop)
-                    bar = widget.verticalScrollBar()
-                    bar.setValue(bar.value() - anchor_offset)
-                elif not preserve_selection:
-                    widget.scrollToTop()
+                        reused = QListWidgetItem()
+                    fid0, it0, fav0, prompt0 = page[0]
+                    self._populate_list_item(reused, fid0, it0, fav0, prompt0)
+                    reused.setSelected(False)
+                    widget.insertItem(0, reused)
+                    while widget.count() > page_len:
+                        widget.takeItem(widget.count() - 1)
+                    if preserve_selection:
+                        if current_key is not None:
+                            new_cur = min(old_row + 1, page_len - 1)
+                            if key(widget.item(new_cur)) == current_key:
+                                widget.setCurrentRow(new_cur, QItemSelectionModel.NoUpdate)
+                        if not widget.selectedItems() and page_len:
+                            cur = widget.currentItem()
+                            if cur is None:
+                                widget.setCurrentRow(0, QItemSelectionModel.NoUpdate)
+                                cur = widget.currentItem()
+                            if cur is not None:
+                                cur.setSelected(True)
+                        if anchor_key is not None:
+                            anchor_item = widget.item(1) if key(widget.item(1)) == anchor_key else None
+                            if anchor_item is None:
+                                for idx in range(page_len):
+                                    cand = widget.item(idx)
+                                    if key(cand) == anchor_key:
+                                        anchor_item = cand
+                                        break
+                            if anchor_item is not None:
+                                widget.doItemsLayout()
+                                widget.scrollToItem(anchor_item, QAbstractItemView.PositionAtTop)
+                                bar = widget.verticalScrollBar()
+                                bar.setValue(bar.value() - anchor_offset)
+                    else:
+                        widget.clearSelection()
+                        widget.setCurrentRow(0, QItemSelectionModel.ClearAndSelect)
+                        widget.scrollToTop()
+                else:
+                    # In-place reuse of existing QListWidgetItem rows avoids clear() + 100x allocation.
+                    while widget.count() > page_len:
+                        widget.takeItem(widget.count() - 1)
+                    current_row = None
+                    anchor_item = None
+                    for idx, (fid, it, favorite, prompt) in enumerate(page):
+                        if idx < widget.count():
+                            item = widget.item(idx)
+                            if (
+                                not mirror_valid
+                                or idx >= len(prev_page)
+                                or prev_page[idx][1] is not it
+                                or prev_page[idx][0] != fid
+                                or prev_page[idx][2] != favorite
+                                or prev_page[idx][3] is not prompt
+                            ):
+                                self._populate_list_item(item, fid, it, favorite, prompt)
+                        else:
+                            item = QListWidgetItem()
+                            self._populate_list_item(item, fid, it, favorite, prompt)
+                            widget.addItem(item)
+                        item_key = key(item)
+                        want_selected = item_key in selected
+                        if item.isSelected() != want_selected:
+                            item.setSelected(want_selected)
+                        if item_key == current_key:
+                            current_row = idx
+                        if item_key == anchor_key:
+                            anchor_item = item
+                    if page_len:
+                        row = current_row if current_row is not None else max(0, min(old_row, page_len - 1))
+                        widget.setCurrentRow(row, QItemSelectionModel.NoUpdate)
+                        if not widget.selectedItems():
+                            widget.currentItem().setSelected(True)
+                    if anchor_item is not None:
+                        widget.doItemsLayout()
+                        widget.scrollToItem(anchor_item, QAbstractItemView.PositionAtTop)
+                        bar = widget.verticalScrollBar()
+                        bar.setValue(bar.value() - anchor_offset)
+                    elif not preserve_selection:
+                        widget.scrollToTop()
             finally:
                 widget.blockSignals(False)
                 widget.setUpdatesEnabled(True)
+            self._rendered_pages[active_tab] = page
 
         self._sync_tooltips()
         self._sync_pagination()
@@ -2476,35 +2816,75 @@ class ClipPanel(QWidget):
     def _apply_filter(self, reset_selection: bool = False) -> None:
         q = (self._search.text() or "").strip().lower()
         cat = self._active_category
+        prev_q, prev_cat = self._last_filter
         changed = (q, cat) != self._last_filter
         if changed or reset_selection:
             self._pages = [0, 0, 0]
         self._last_filter = (q, cat)
 
-        def _preview_lc(it: ClipboardItem) -> str:
-            if it._search_index is not None:
-                return it._search_index
-            key = self._item_cache_key(it)
-            cached = self._search_cache.get(key)
-            if cached is not None:
-                return cached
-            val = _clean_preview(it, 10_000).lower()
-            self._search_cache[key] = val
-            return val
+        same_data = self._data_version == self._last_filter_version
+        if same_data and not changed:
+            self._filter_prompts(q)
+            self._sync_tab_labels()
+            self._refresh_lists(preserve_selection=not reset_selection)
+            return
 
-        def _matches_query(it: ClipboardItem) -> bool:
-            if cat != "all" and self._item_display_type(it) != cat:
-                return False
-            if not q or q in _preview_lc(it):
-                return True
-            return it.item_type == "files" and any(q in path.lower() for path in (it.file_paths or ()))
+        self._last_filter_version = self._data_version
 
         if not q and cat == "all":
             self._filtered_items = self._all_items[:]
             self._fav_filtered = self._favorites[:]
         else:
-            self._filtered_items = [it for it in self._all_items if _matches_query(it)]
-            self._fav_filtered = [(fid, it) for fid, it in self._favorites if _matches_query(it)]
+            # Narrow from previous results when typing extends the prior query on unchanged data.
+            narrow = same_data and cat == prev_cat and bool(prev_q) and q.startswith(prev_q)
+            src_all = self._filtered_items if narrow else self._all_items
+            src_fav = self._fav_filtered if narrow else self._favorites
+            search_cache = self._search_cache
+            check_cat = cat != "all" and not narrow
+            need_file_fallback = bool(q) and ("  " in q or "\t" in q or any(ch.isspace() and ch != " " for ch in q))
+
+            if not q:
+                self._filtered_items = [it for it in src_all if it.display_type == cat]
+                self._fav_filtered = [(fid, it) for fid, it in src_fav if it.display_type == cat]
+            else:
+                filtered_all: list[ClipboardItem] = []
+                append_all = filtered_all.append
+                for it in src_all:
+                    if check_cat and it.display_type != cat:
+                        continue
+                    idx = it._search_index
+                    if idx is None:
+                        ckey = (it.record_key, it._fingerprint)
+                        idx = search_cache.get(ckey)
+                        if idx is None:
+                            idx = _clean_preview(it, 10_000).lower()
+                            search_cache[ckey] = idx
+                    if q in idx:
+                        append_all(it)
+                    elif it.item_type == "files" and (need_file_fallback or it._search_index is None):
+                        if any(q in path.lower() for path in (it.file_paths or ())):
+                            append_all(it)
+                self._filtered_items = filtered_all
+
+                filtered_fav: list[tuple[str, ClipboardItem]] = []
+                append_fav = filtered_fav.append
+                for pair in src_fav:
+                    it = pair[1]
+                    if check_cat and it.display_type != cat:
+                        continue
+                    idx = it._search_index
+                    if idx is None:
+                        ckey = (it.record_key, it._fingerprint)
+                        idx = search_cache.get(ckey)
+                        if idx is None:
+                            idx = _clean_preview(it, 10_000).lower()
+                            search_cache[ckey] = idx
+                    if q in idx:
+                        append_fav(pair)
+                    elif it.item_type == "files" and (need_file_fallback or it._search_index is None):
+                        if any(q in path.lower() for path in (it.file_paths or ())):
+                            append_fav(pair)
+                self._fav_filtered = filtered_fav
 
         self._filter_prompts(q)
         self._sync_tab_labels()
@@ -2904,6 +3284,8 @@ class ClipPanel(QWidget):
         if ok and self._get_favorites is not None:
             try:
                 self._favorites = self._get_favorites()
+                self._fav_id_set = {fid for fid, _ in self._favorites}
+                self._data_version += 1
             except Exception:
                 pass
         self._apply_filter()
@@ -2949,6 +3331,8 @@ class ClipPanel(QWidget):
         if self._get_favorites is not None:
             try:
                 self._favorites = self._get_favorites()
+                self._fav_id_set = {fid for fid, _ in self._favorites}
+                self._data_version += 1
             except Exception:
                 pass
         self._apply_filter()
@@ -2977,6 +3361,8 @@ class ClipPanel(QWidget):
         if self._get_favorites is not None:
             try:
                 self._favorites = self._get_favorites()
+                self._fav_id_set = {fid for fid, _ in self._favorites}
+                self._data_version += 1
             except Exception:
                 pass
         self._pages[FAVORITES] = 0
@@ -3007,6 +3393,8 @@ class ClipPanel(QWidget):
         if self._get_favorites is not None:
             try:
                 self._favorites = self._get_favorites()
+                self._fav_id_set = {fid for fid, _ in self._favorites}
+                self._data_version += 1
             except Exception:
                 pass
         self._pages[FAVORITES] = target // self._PAGE_SIZE
@@ -3039,6 +3427,8 @@ class ClipPanel(QWidget):
         if self._get_favorites is not None:
             try:
                 self._favorites = self._get_favorites()
+                self._fav_id_set = {fid for fid, _ in self._favorites}
+                self._data_version += 1
             except Exception:
                 pass
         self._apply_filter()
@@ -3076,17 +3466,88 @@ class ClipPanel(QWidget):
             fid = None
         return fid if fid in fav_ids else None
 
-    def _open_share(self, selected: bool = False) -> None:
-        if self._share_dialog is not None:
-            self._share_dialog.raise_()
-            self._share_dialog.activateWindow()
-            return
+    def _notify_share_received(self, paths: list[str]) -> bool:
+        if not paths or self._on_share_received is None:
+            return False
         try:
-            from .ui_mishare import ShareDialog
-        except ImportError:
-            QMessageBox.warning(self, "小米互传", "互传组件未安装，请更新应用或安装 requirements.txt 中的依赖。")
-            return
-        items = []
+            result = self._on_share_received(paths)
+            return result is not False
+        except Exception:
+            return False
+
+    def _update_share_prefs(
+        self,
+        device_name: str,
+        network_address: str,
+        device_host: str | None = None,
+    ) -> None:
+        device_name = (device_name or "").strip()
+        network_address = (network_address or "").strip()
+        new_host = self._share_device_host if device_host is None else (device_host or "").strip()
+        if not device_name:
+            new_host = ""
+        changed = (
+            device_name != self._share_device_name
+            or new_host != self._share_device_host
+            or network_address != self._share_network_address
+        )
+        self._share_device_name = device_name
+        self._share_device_host = new_host
+        self._share_network_address = network_address
+        self._sync_send_button()
+        if changed and self._on_share_prefs_changed is not None:
+            try:
+                self._on_share_prefs_changed(device_name, network_address, new_host)
+            except TypeError:
+                self._on_share_prefs_changed(device_name, network_address)
+            except Exception:
+                pass
+
+    def _sync_send_button(self) -> None:
+        pref = self._share_device_name
+        compact = self.width() < 560
+        if pref and not compact:
+            short = pref if len(pref) <= 12 else pref[:11].rstrip() + "…"
+            self._btn_send.setText(f"发给 {short}")
+        else:
+            self._btn_send.setText("发送")
+        if pref:
+            tip = f"一键用小米互传发给 {pref}（Alt+S）；右键可选择其他设备"
+            self._btn_send.setToolTip(tip)
+            self._btn_send.setAccessibleName(f"一键发给 {pref}")
+            self._btn_batch_send.setToolTip(f"一键将所选内容发给 {pref}")
+        else:
+            self._btn_send.setToolTip("用小米互传发送所选内容（Alt+S），手机也可向本机发送")
+            self._btn_send.setAccessibleName("用小米互传发送所选内容")
+            self._btn_batch_send.setToolTip("用小米互传发送所选内容")
+
+    def _show_send_button_menu(self, pos) -> None:
+        menu = QMenu(self._btn_send)
+        if self._share_device_name:
+            menu.addAction(
+                f"一键发给 {self._share_device_name}",
+                lambda: self._open_share(True, quick=True),
+            )
+            menu.addAction(
+                "选择其他设备发送…",
+                lambda: self._open_share(True, quick=False),
+            )
+            menu.addSeparator()
+            menu.addAction(
+                "忘记常用设备",
+                lambda: self._update_share_prefs("", self._share_network_address),
+            )
+        else:
+            menu.addAction("用小米互传发送…", lambda: self._open_share(True, quick=False))
+        menu.addAction("打开小米互传（接收 / 发文件）", lambda: self._open_share(False))
+        menu.exec(self._btn_send.mapToGlobal(pos))
+        menu.deleteLater()
+
+    def _open_share(self, selected: bool = False, *, quick: bool = False, pick_on_open: bool = False) -> None:
+        if self._filter_timer.isActive():
+            self._filter_timer.stop()
+            self._apply_filter()
+        items: list[ClipboardItem] = []
         if selected:
             widget = self._current_list()
             rows = sorted(widget.selectedItems(), key=widget.row)
@@ -3095,11 +3556,45 @@ class ClipPanel(QWidget):
             items = [row.data(ROLE_ITEM) for row in rows]
             if not items or any(item is None for item in items):
                 return
+        self._open_share_items(items, quick=quick, pick_on_open=pick_on_open)
+
+    def _open_share_items(
+        self,
+        items: list[ClipboardItem],
+        *,
+        quick: bool = False,
+        pick_on_open: bool = False,
+    ) -> None:
+        quick_target = self._share_device_name if (quick and items and self._share_device_name) else ""
+        existing = self._share_dialog
+        if existing is not None and not existing.pending:
+            if existing.phase in ("idle", "sent", "saved", "error"):
+                if items:
+                    existing._cancel_auto_close()
+                    existing.items = list(items)
+                    existing.quick_target = quick_target
+                    existing._auto_sent = False
+                    existing._refresh()
+                elif pick_on_open:
+                    QTimer.singleShot(0, existing._pick)
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
+        if existing is not None:
+            return
+        try:
+            from .ui_mishare import ShareDialog
+        except ImportError:
+            QMessageBox.warning(self, "小米互传", "互传组件未安装，请更新应用或安装 requirements.txt 中的依赖。")
+            return
         self._close_preview()
-        dialog = ShareDialog(self, items)
+        dialog = ShareDialog(self, items, quick_target=quick_target, pick_on_open=pick_on_open)
         self._share_dialog = dialog
         dialog.finished.connect(self._share_finished)
-        dialog.open()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _share_finished(self):
         self._share_dialog = None
@@ -3122,7 +3617,11 @@ class ClipPanel(QWidget):
         if widget is self._list_prompts:
             prompt = it.data(ROLE_PROMPT)
             menu.addAction("仅复制正文", lambda: self._activate_current(False))
-            menu.addAction("用小米互传发送…", lambda: self._open_share(True))
+            if self._share_device_name:
+                menu.addAction(f"一键发给 {self._share_device_name}", lambda: self._open_share(True, quick=True))
+                menu.addAction("用小米互传发送（选设备）…", lambda: self._open_share(True, quick=False))
+            else:
+                menu.addAction("用小米互传发送…", lambda: self._open_share(True, quick=False))
             menu.addAction("编辑提示词…", self._prompt_action)
             menu.addAction("取消置顶" if prompt.pinned else "置顶", self._pin_prompt)
             menu.addSeparator()
@@ -3138,7 +3637,11 @@ class ClipPanel(QWidget):
             act_edit = menu.addAction("编辑文本")
         if self._can_save_prompt(item_obj):
             menu.addAction("存为提示词…", self._prompt_action)
-        menu.addAction("用小米互传发送…", lambda: self._open_share(True))
+        if self._share_device_name:
+            menu.addAction(f"一键发给 {self._share_device_name}", lambda: self._open_share(True, quick=True))
+            menu.addAction("用小米互传发送（选设备）…", lambda: self._open_share(True, quick=False))
+        else:
+            menu.addAction("用小米互传发送…", lambda: self._open_share(True, quick=False))
         act_del = None
         act_del_history = None
         act_up = None
@@ -3248,10 +3751,12 @@ class ClipPanel(QWidget):
         self._btn_pause.setToolTip(label)
         self._btn_pause.setAccessibleName(label)
         self._btn_pause.setIcon(control_icon("play" if self._paused else "pause", self._colors["muted"]))
-        for widget in (self._status, self._status_dot):
-            widget.setProperty("paused", self._paused)
-            widget.style().unpolish(widget)
-            widget.style().polish(widget)
+        if self._last_paused_styled != self._paused:
+            self._last_paused_styled = self._paused
+            for widget in (self._status, self._status_dot):
+                widget.setProperty("paused", self._paused)
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
 
     def _sync_search_key(self) -> None:
         self._search_key.move(self._search.width() - 61, (self._search.height() - 23) // 2)
@@ -3259,12 +3764,17 @@ class ClipPanel(QWidget):
 
     def _sync_tab_labels(self) -> None:
         counts = self._tab_counts()
+        narrow = self.width() < 510
+        state = (counts, narrow)
+        if state == self._last_tab_label_state:
+            return
+        self._last_tab_label_state = state
         for index, name in enumerate(TAB_NAMES):
             full = f"{name}  {counts[index]}"
             label = self._count_labels[index]
             label.setText(str(counts[index]))
             size = max(21, label.fontMetrics().horizontalAdvance(label.text()) + 12) + 10
-            if self.width() < 510:
+            if narrow:
                 if self._navigation.tabButton(index, QTabBar.RightSide) is not None:
                     self._navigation.setTabButton(index, QTabBar.RightSide, None)
                     label.hide()
@@ -3287,6 +3797,7 @@ class ClipPanel(QWidget):
         self._categories.manage.setToolButtonStyle(Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon)
         self._btn_new_prompt.setText("新建" if compact else "新建提示词")
         self._btn_new_prompt.setAccessibleName("新建提示词")
+        self._sync_send_button()
         self._sync_search_key()
 
     def _sync_tab_controls(self) -> None:
@@ -3304,13 +3815,16 @@ class ClipPanel(QWidget):
         self._act_prompt.setText("编辑提示词…  F2" if prompts else "存为提示词…")
         self._btn_prompt.setToolTip("编辑提示词  F2" if prompts else "将所选文字另存为提示词")
         self._btn_prompt.setIcon(control_icon("edit" if prompts else "prompt", self._colors["accent"]))
+        active_changed = self._last_active_tab_styled != tab
+        self._last_active_tab_styled = tab
         for index, kind in enumerate(("history", "star", "prompt")):
             color = self._colors["accent" if index == tab else "muted"]
             self._navigation.setTabIcon(index, control_icon(kind, color))
-            count = self._count_labels[index]
-            count.setProperty("active", index == tab)
-            count.style().unpolish(count)
-            count.style().polish(count)
+            if active_changed:
+                count = self._count_labels[index]
+                count.setProperty("active", index == tab)
+                count.style().unpolish(count)
+                count.style().polish(count)
         self._search.setPlaceholderText(("搜索复制过的内容", "搜索收藏", "搜索标题、正文或分类")[tab])
         self._search.setAccessibleName(self._search.placeholderText())
         self.set_auto_paste(self._auto_paste)
@@ -3327,7 +3841,13 @@ class ClipPanel(QWidget):
 
     def set_theme(self, mode: str) -> None:
         self._theme_mode = mode
-        self._colors = colors = theme_colors(mode)
+        colors = theme_colors(mode)
+        if self._applied_palette == colors:
+            return
+        self._applied_palette = colors
+        self._colors = colors
+        self._last_paused_styled = None
+        self._last_active_tab_styled = None
         self._apply_styles()
         dpr = self.devicePixelRatioF()
         self._logo.setPixmap(app_logo(30, dpr))
@@ -3335,6 +3855,7 @@ class ClipPanel(QWidget):
         self._btn_activate.setIcon(control_icon("enter", colors["accent_text"]))
         self._btn_share.setIcon(control_icon("share", colors["accent"]))
         self._btn_send.setIcon(control_icon("send", colors["accent"]))
+        self._btn_batch_send.setIcon(control_icon("send", colors["accent"]))
         self._btn_new_prompt.setIcon(control_icon("plus", colors["accent"]))
         self._btn_activate.setIconSize(QSize(17, 17))
         for control, kind in (

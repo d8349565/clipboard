@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import threading
 from dataclasses import dataclass
@@ -20,9 +21,20 @@ MOD_NOREPEAT = getattr(win32con, "MOD_NOREPEAT", 0x4000)
 
 
 WM_CLIPBOARDUPDATE = 0x031D
+WM_COPYDATA = 0x004A
 WM_APP_REGISTER_HOTKEY = win32con.WM_APP + 1
 WM_APP_UNREGISTER_HOTKEY = win32con.WM_APP + 2
 WM_APP_SHOW_PANEL = win32con.WM_APP + 3
+COPYDATA_SEND_FILES = 0x43484D53
+_MAX_COPYDATA_BYTES = 2 * 1024 * 1024
+
+
+class _COPYDATASTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("dwData", ctypes.c_size_t),
+        ("cbData", ctypes.c_uint32),
+        ("lpData", ctypes.c_void_p),
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +45,11 @@ class HotkeyEvent:
 @dataclass(frozen=True, slots=True)
 class ShowPanelEvent:
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class SendFilesEvent:
+    paths: tuple[str, ...]
 
 
 EventCallback = Callable[[object], None]
@@ -197,6 +214,30 @@ class ClipboardListener:
                 log.debug("激活面板事件回调异常", exc_info=True)
             return 0
 
+        if msg == WM_COPYDATA:
+            try:
+                if not lparam:
+                    return 0
+                cds = _COPYDATASTRUCT.from_address(int(lparam))
+                if cds.dwData != COPYDATA_SEND_FILES or not cds.lpData or not (0 < cds.cbData <= _MAX_COPYDATA_BYTES):
+                    return 0
+                raw = ctypes.string_at(cds.lpData, cds.cbData)
+                decoded = raw.decode("utf-8", errors="ignore")
+                if decoded.startswith("["):
+                    loaded = json.loads(decoded)
+                    if not isinstance(loaded, list):
+                        return 0
+                    paths = tuple(str(p).strip() for p in loaded if isinstance(p, str) and p.strip())
+                else:
+                    paths = tuple(line.strip() for line in decoded.split("\n") if line.strip())
+                if not paths:
+                    return 0
+                self._on_event(SendFilesEvent(paths=paths))
+                return 1
+            except Exception:
+                log.debug("处理 WM_COPYDATA 文件发送事件异常", exc_info=True)
+                return 0
+
         if msg == win32con.WM_HOTKEY:
             try:
                 self._on_event(HotkeyEvent(hotkey_id=int(wparam)))
@@ -260,7 +301,7 @@ class ClipboardListener:
                 except Exception:
                     log.debug("取消剪贴板定时器异常", exc_info=True)
 
-            timer = threading.Timer(0.12, self._do_capture, args=(generation,))
+            timer = threading.Timer(0.05, self._do_capture, args=(generation,))
             timer.daemon = True
             self._capture_timer = timer
         timer.start()

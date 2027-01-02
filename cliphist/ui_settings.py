@@ -32,7 +32,7 @@ from .themes import THEME_NAMES, dialog_styles, theme_colors
 from .ui_icons import control_icon, type_icon
 
 
-ApplySettings = Callable[[str, str, int, bool, bool, bool, int, int, str, str, bool], tuple[bool, str | None]]
+ApplySettings = Callable[..., tuple[bool, str | None]]
 BackupDatabase = Callable[[str], tuple[bool, str | None]]
 DatabaseSummary = Callable[[str], str]
 
@@ -121,6 +121,7 @@ class SettingsDialog(QDialog):
         self._auto_paste = QCheckBox("回车或双击时，直接粘贴到原窗口", card)
         self._trim_text_edges = QCheckBox("自动去掉文本首尾的空格和换行", card)
         self._autostart = QCheckBox("开机时自动启动 ClipHist", card)
+        self._shell_menu = QCheckBox("在资源管理器文件右键菜单中添加「用小米互传发送」", card)
         self._panel_width = QSpinBox(card)
         self._panel_height = QSpinBox(card)
         self._hotkey_show.setKeySequence(_stored_key_sequence(settings.hotkey_show_panel))
@@ -132,6 +133,7 @@ class SettingsDialog(QDialog):
         self._auto_paste.setChecked(settings.auto_paste)
         self._trim_text_edges.setChecked(settings.trim_text_edges)
         self._autostart.setChecked(settings.autostart_enabled)
+        self._shell_menu.setChecked(settings.shell_context_menu)
         self._panel_width.setRange(400, 1600)
         self._panel_width.setSingleStep(20)
         self._panel_width.setValue(settings.panel_width)
@@ -280,6 +282,13 @@ class SettingsDialog(QDialog):
         self._trim_text_edges.setAccessibleDescription(trim_hint.text())
         content_layout.addWidget(trim_hint)
         content_layout.addWidget(self._autostart)
+        content_layout.addWidget(self._shell_menu)
+        shell_hint = QLabel("右键选中文件即可直接发给手机（无需管理员权限；Windows 默认单次最多 15 个文件，Win11 默认菜单在「显示更多选项」中）。", content)
+        shell_hint.setObjectName("settingsHint")
+        shell_hint.setWordWrap(True)
+        shell_hint.setIndent(28)
+        self._shell_menu.setAccessibleDescription(shell_hint.text())
+        content_layout.addWidget(shell_hint)
         content_layout.addWidget(self._btn_advanced, 0, Qt.AlignLeft)
         content_layout.addWidget(self._advanced)
         content_layout.addStretch(1)
@@ -427,6 +436,7 @@ class SettingsDialog(QDialog):
         self._auto_paste.setChecked(False)
         self._trim_text_edges.setChecked(False)
         self._autostart.setChecked(False)
+        self._shell_menu.setChecked(False)
         self._panel_width.setValue(640)
         self._panel_height.setValue(620)
         self._db_path.clear()
@@ -451,6 +461,7 @@ class SettingsDialog(QDialog):
             self._db_path.text().strip(),
             self._theme.currentData(),
             self._trim_text_edges.isChecked(),
+            self._shell_menu.isChecked(),
         )
         if not ok:
             QMessageBox.warning(self, "设置", msg or "保存失败")

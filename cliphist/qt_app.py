@@ -14,6 +14,8 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
+from typing import TYPE_CHECKING
+
 import win32api
 import win32con
 import win32gui
@@ -34,11 +36,26 @@ from .persistence import AsyncSQLiteHistoryStore
 from .prompts import PromptStore
 from .settings import AppSettings, default_app_dir, default_db_path, load_settings, save_settings
 from .set_clipboard import set_clipboard_item
+from .shell_menu import is_shell_menu_enabled, set_shell_menu_enabled, update_shell_menu_label
 from .store import ClipboardHistory
 from .themes import apply_application_theme, normalize_theme
 from .ui_panel import ClipPanel
-from .ui_settings import SettingsDialog
-from .win_listener import ClipboardListener, HotkeyEvent, ShowPanelEvent
+from .win_listener import ClipboardListener, HotkeyEvent, SendFilesEvent, ShowPanelEvent
+
+if TYPE_CHECKING:
+    from .ui_settings import SettingsDialog
+
+
+_win_user32 = None
+_win_kernel32 = None
+
+
+def _get_win32_focus_dlls():
+    global _win_user32, _win_kernel32
+    if _win_user32 is None and os.name == "nt":
+        _win_user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _win_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    return _win_user32, _win_kernel32
 
 
 HOTKEY_TOGGLE_PANEL = 1
@@ -101,7 +118,7 @@ class _StartupLoadResult:
 
 
 class ClipHistApp:
-    def __init__(self) -> None:
+    def __init__(self, initial_send_files: list[str] | None = None) -> None:
         self.qt_app = QApplication(sys.argv)
         self.qt_app.setQuitOnLastWindowClosed(False)
 
@@ -118,12 +135,23 @@ class ClipHistApp:
         self.qt_app.setStyle("Fusion")
         apply_application_theme(self.qt_app, self._theme_mode)
         actual_autostart = is_autostart_enabled()
-        if actual_autostart != self.settings.autostart_enabled:
-            self.settings = replace(self.settings, autostart_enabled=actual_autostart)
+        actual_shell_menu = is_shell_menu_enabled()
+        if actual_autostart != self.settings.autostart_enabled or actual_shell_menu != self.settings.shell_context_menu:
+            self.settings = replace(
+                self.settings,
+                autostart_enabled=actual_autostart,
+                shell_context_menu=actual_shell_menu,
+            )
             try:
                 self._save_current_settings()
             except Exception:
-                log.debug("同步开机自启设置失败", exc_info=True)
+                log.debug("同步系统集成设置失败", exc_info=True)
+        elif actual_shell_menu:
+            try:
+                # Refresh command/icon/label in case the executable moved or was upgraded.
+                set_shell_menu_enabled(True, device_name=self.settings.share_device_name)
+            except Exception:
+                log.debug("刷新资源管理器右键菜单失败", exc_info=True)
         self.paused = False
         self.history = ClipboardHistory(max_items=self.settings.max_items)
         self._store: AsyncSQLiteHistoryStore | None = None
@@ -177,8 +205,14 @@ class ClipHistApp:
             on_toggle_pause=lambda: self._set_paused(not self.paused),
             on_resize=self._on_panel_resized,
             blob_load_failed=lambda item: self._blob_key(item) in self._failed_blob_keys,
+            theme=self._theme_mode,
+            share_device_name=self.settings.share_device_name,
+            share_device_host=self.settings.share_device_host,
+            share_network_address=self.settings.share_network_address,
+            on_share_prefs_changed=self._on_share_prefs_changed,
+            get_latest_clipboard_item=self._latest_sendable_item,
+            on_share_received=self._record_received_share_files,
         )
-        self.panel.set_theme(self._theme_mode)
         self.panel.set_auto_paste(self.settings.auto_paste)
         self.panel.set_trim_text_edges(self.settings.trim_text_edges)
         self.panel.apply_configured_size(self.settings.panel_width, self.settings.panel_height)
@@ -192,8 +226,14 @@ class ClipHistApp:
         self._bridge.event.connect(self._handle_event)
         self._refresh_timer = QTimer(self._bridge)
         self._refresh_timer.setSingleShot(True)
-        self._refresh_timer.setInterval(40)
+        self._refresh_timer.setInterval(16)
         self._refresh_timer.timeout.connect(self._refresh_panel)
+
+        self._pending_shell_send_paths: list[str] = []
+        self._shell_send_timer = QTimer(self._bridge)
+        self._shell_send_timer.setSingleShot(True)
+        self._shell_send_timer.setInterval(220)
+        self._shell_send_timer.timeout.connect(self._flush_shell_send_files)
 
         self.listener = ClipboardListener(on_event=self._bridge.event.emit)
         self.listener.start()
@@ -206,6 +246,8 @@ class ClipHistApp:
             self._start_persistence_async()
         self._sync_ui_state()
         QTimer.singleShot(50, self._prewarm_panel)
+        if initial_send_files:
+            self._queue_shell_send_files(initial_send_files)
 
     def _prewarm_panel(self) -> None:
         if self._closing:
@@ -229,10 +271,27 @@ class ClipHistApp:
 
     def _build_tray_menu(self) -> QMenu:
         menu = QMenu()
+        menu.aboutToShow.connect(self._sync_tray_share_actions)
 
         act_open = QAction("打开面板", menu)
         act_open.triggered.connect(self._open_panel_from_tray)
         menu.addAction(act_open)
+
+        menu.addSeparator()
+
+        self._act_tray_send_latest = QAction("小米互传：发送最新记录", menu)
+        self._act_tray_send_latest.triggered.connect(self._tray_send_latest)
+        menu.addAction(self._act_tray_send_latest)
+
+        act_share_receive = QAction("小米互传：接收手机文件", menu)
+        act_share_receive.triggered.connect(self._tray_open_share_receive)
+        menu.addAction(act_share_receive)
+
+        act_share_files = QAction("小米互传：选择文件发送…", menu)
+        act_share_files.triggered.connect(self._tray_open_share_files)
+        menu.addAction(act_share_files)
+
+        menu.addSeparator()
 
         act_settings = QAction("设置…", menu)
         act_settings.triggered.connect(self._open_settings)
@@ -269,6 +328,216 @@ class ClipHistApp:
 
         return menu
 
+    def _record_received_share_files(self, paths: list[str]) -> bool:
+        if self._closing or not paths:
+            return False
+        valid: list[str] = []
+        seen: set[str] = set()
+        for raw in paths:
+            p = os.path.abspath(str(raw).strip())
+            if not p or p in seen:
+                continue
+            try:
+                if os.path.isfile(p):
+                    valid.append(p)
+                    seen.add(p)
+            except OSError:
+                continue
+        if not valid:
+            return False
+        item = ClipboardItem(
+            created_at=ClipboardItem.now_utc(),
+            item_type="files",
+            file_paths=tuple(valid),
+        ).prepared()
+        if not self.history.add(item):
+            return True
+        self._mark_data_dirty()
+        if self._persistence_enabled and self._store is not None:
+            try:
+                future = self._store.submit("insert_and_trim", item, self.history.max_items)
+                result = _PersistResult(item, future)
+                self._pending_inserts[item.record_key] = result
+                future.add_done_callback(lambda _done: self._bridge.event.emit(result))
+            except Exception as exc:
+                self._notify_error("持久化写入失败", str(exc))
+        self._schedule_panel_refresh()
+        return True
+
+    def _on_share_prefs_changed(
+        self,
+        device_name: str,
+        network_address: str,
+        device_host: str | None = None,
+    ) -> None:
+        new_host = self.settings.share_device_host if device_host is None else device_host
+        if not device_name:
+            new_host = ""
+        device_changed = device_name != self.settings.share_device_name
+        if (
+            not device_changed
+            and new_host == self.settings.share_device_host
+            and network_address == self.settings.share_network_address
+        ):
+            return
+        self.settings = replace(
+            self.settings,
+            share_device_name=device_name,
+            share_device_host=new_host,
+            share_network_address=network_address,
+        )
+        if device_changed and self.settings.shell_context_menu:
+            try:
+                update_shell_menu_label(device_name)
+            except Exception:
+                log.debug("更新资源管理器右键菜单设备名称失败", exc_info=True)
+        try:
+            self._save_current_settings()
+        except Exception:
+            log.debug("保存小米互传常用设备设置失败", exc_info=True)
+
+    def _queue_shell_send_files(self, paths: list[str] | tuple[str, ...]) -> None:
+        if self._closing:
+            return
+        pending = getattr(self, "_pending_shell_send_paths", None)
+        if pending is None:
+            pending = []
+            self._pending_shell_send_paths = pending
+        existing = set(pending)
+        added = False
+        for raw in paths:
+            p = os.path.abspath(str(raw).strip().strip('"'))
+            if p and p not in existing:
+                try:
+                    is_file = os.path.isfile(p)
+                except OSError:
+                    is_file = False
+                if is_file:
+                    pending.append(p)
+                    existing.add(p)
+                    added = True
+        if added and hasattr(self, "_shell_send_timer"):
+            self._shell_send_timer.start()
+
+    def _flush_shell_send_files(self) -> None:
+        if self._closing:
+            return
+        paths = list(self._pending_shell_send_paths)
+        if not paths:
+            return
+        dlg = getattr(self.panel, "_share_dialog", None)
+        if dlg is not None and dlg.isVisible():
+            if dlg.pending == "close":
+                # Dialog is closing; retry shortly once closed.
+                if hasattr(self, "_shell_send_timer"):
+                    self._shell_send_timer.start()
+                return
+            if dlg.phase in ("sending", "receiving", "confirm", "declining"):
+                # Keep queued files instead of dropping them; send automatically once idle.
+                if not getattr(dlg, "_shell_flush_hooked", False):
+                    dlg._shell_flush_hooked = True
+                    if hasattr(dlg, "became_idle"):
+                        dlg.became_idle.connect(self._flush_shell_send_files)
+                    dlg.finished.connect(self._flush_shell_send_files)
+                try:
+                    self.tray.showMessage(
+                        "ClipHist - 小米互传",
+                        f"当前正在传输，完成后将自动准备新选中的 {len(paths)} 个文件。",
+                        QSystemTrayIcon.Information,
+                        3000,
+                    )
+                except Exception:
+                    pass
+                dlg.raise_()
+                dlg.activateWindow()
+                return
+            if dlg.phase in ("prepare", "search") and not dlg.pending:
+                # Merge late-arriving files from multi-select Explorer invocations into the same batch.
+                self._pending_shell_send_paths.clear()
+                merged: list[str] = []
+                seen: set[str] = set()
+                for existing_item in dlg.items:
+                    if existing_item.item_type == "files":
+                        for fp in existing_item.file_paths or ():
+                            if fp not in seen:
+                                merged.append(fp)
+                                seen.add(fp)
+                for fp in paths:
+                    if fp not in seen:
+                        merged.append(fp)
+                        seen.add(fp)
+                dlg.items = [ClipboardItem(ClipboardItem.now_utc(), "files", file_paths=tuple(merged)).prepared()]
+                dlg.quick_target = self.settings.share_device_name
+                dlg._auto_sent = False
+                dlg._refresh()
+                dlg.raise_()
+                dlg.activateWindow()
+                return
+            if dlg.phase in ("idle", "sent", "saved", "error") and not dlg.pending:
+                self._pending_shell_send_paths.clear()
+                item = ClipboardItem(ClipboardItem.now_utc(), "files", file_paths=tuple(paths)).prepared()
+                dlg._cancel_auto_close()
+                dlg.items = [item]
+                dlg.quick_target = self.settings.share_device_name
+                dlg._auto_sent = False
+                dlg._refresh()
+                dlg.raise_()
+                dlg.activateWindow()
+                return
+        self._pending_shell_send_paths.clear()
+        item = ClipboardItem(ClipboardItem.now_utc(), "files", file_paths=tuple(paths)).prepared()
+        self.panel._open_share_items([item], quick=True)
+
+    def _latest_sendable_item(self) -> ClipboardItem | None:
+        for item in self.history.items()[:5]:
+            if item.item_type == "files" and item.file_paths:
+                return item
+            if item.item_type == "image" and (item.raw_bytes or item.raw_size):
+                return item
+            if item.item_type in ("text", "html", "rtf") and item.text:
+                return item
+        return None
+
+    def _sync_tray_share_actions(self) -> None:
+        act = getattr(self, "_act_tray_send_latest", None)
+        if act is None:
+            return
+        latest = self._latest_sendable_item()
+        pref = self.settings.share_device_name
+        if latest is None:
+            act.setText("小米互传：发送最新记录（暂无）")
+            act.setEnabled(False)
+            return
+        if latest.item_type == "image":
+            brief = "截图"
+        elif latest.item_type == "files":
+            paths = latest.file_paths or ()
+            name = os.path.basename(paths[0].rstrip("\\/")) or paths[0] if paths else "文件"
+            brief = (name[:12] + "…" if len(name) > 12 else name) + (f" +{len(paths) - 1}" if len(paths) > 1 else "")
+        else:
+            snippet = " ".join((latest.text or "").split())
+            brief = snippet[:12] + "…" if len(snippet) > 12 else snippet
+        if pref:
+            act.setText(f"小米互传：发给 {pref}（{brief}）")
+        else:
+            act.setText(f"小米互传：发送最新记录（{brief}）")
+        act.setEnabled(True)
+
+    def _tray_send_latest(self) -> None:
+        latest = self._latest_sendable_item()
+        if latest is None:
+            return
+        self._sync_panel_data()
+        self.panel._open_share_items([latest], quick=True)
+
+    def _tray_open_share_receive(self) -> None:
+        self._sync_panel_data()
+        self.panel._open_share_items([], quick=False)
+
+    def _tray_open_share_files(self) -> None:
+        self._sync_panel_data()
+        self.panel._open_share_items([], quick=True, pick_on_open=True)
+
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.Trigger:
             self._open_panel_from_tray()
@@ -302,8 +571,7 @@ class ClipHistApp:
             if not hwnd:
                 return
             if os.name == "nt":
-                user32 = ctypes.WinDLL("user32", use_last_error=True)
-                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                user32, kernel32 = _get_win32_focus_dlls()
                 fg = user32.GetForegroundWindow()
                 if fg and int(fg) != hwnd:
                     fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(int(fg)), None) or 0)
@@ -376,6 +644,8 @@ class ClipHistApp:
             self._settings_dialog.raise_()
             self._settings_dialog.activateWindow()
             return
+        from .ui_settings import SettingsDialog
+
         saved_theme = self.settings.theme
         saved_show_spec = self._hotkey_specs.get(HOTKEY_TOGGLE_PANEL)
         saved_pause_spec = self._hotkey_specs.get(HOTKEY_TOGGLE_PAUSE)
@@ -535,6 +805,10 @@ class ClipHistApp:
 
         if isinstance(evt, ShowPanelEvent):
             self._show_panel_only()
+            return
+
+        if isinstance(evt, SendFilesEvent):
+            self._queue_shell_send_files(evt.paths)
             return
 
         if isinstance(evt, HotkeyEvent):
@@ -1383,6 +1657,7 @@ class ClipHistApp:
         db_path: str = "",
         theme: str | None = None,
         trim_text_edges: bool | None = None,
+        shell_context_menu: bool | None = None,
     ) -> tuple[bool, str | None]:
         max_items = max(1, int(max_items))
         panel_width = max(400, min(int(panel_width), 1600))
@@ -1402,6 +1677,13 @@ class ClipHistApp:
             except Exception:
                 log.exception("更新开机自启设置失败")
                 return False, "热键已更新，但开机自启设置失败"
+
+        if shell_context_menu is not None and shell_context_menu != self.settings.shell_context_menu:
+            try:
+                set_shell_menu_enabled(shell_context_menu, device_name=self.settings.share_device_name)
+            except Exception:
+                log.exception("更新资源管理器右键菜单失败")
+                return False, "热键已更新，但资源管理器右键菜单设置失败"
 
         if db_changed and self._store is not None:
             if self._persistence_enabled:
@@ -1454,6 +1736,9 @@ class ClipHistApp:
             db_path=new_db_path,
             theme=normalize_theme(self.settings.theme if theme is None else theme),
             trim_text_edges=self.settings.trim_text_edges if trim_text_edges is None else trim_text_edges,
+            shell_context_menu=(
+                self.settings.shell_context_menu if shell_context_menu is None else bool(shell_context_menu)
+            ),
         )
         self._apply_theme(self.settings.theme)
         self.panel.set_auto_paste(self.settings.auto_paste)
@@ -1582,6 +1867,8 @@ class ClipHistApp:
             return
         self._closing = True
         self._refresh_timer.stop()
+        if hasattr(self, "_shell_send_timer"):
+            self._shell_send_timer.stop()
         self._clipboard_executor.shutdown(wait=True, cancel_futures=True)
         try:
             self.listener.stop()

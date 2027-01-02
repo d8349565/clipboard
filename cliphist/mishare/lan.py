@@ -37,6 +37,14 @@ class Network:
         return ip in net and ip not in (self.nic.ip, net.network_address, net.broadcast_address)
 
 
+_VIRTUAL_NIC_HINTS = (
+    "vmware", "virtual", "vbox", "vpn", "hyper-v", "wsl", "vethernet",
+    "docker", "tailscale", "zerotier", "wireguard", "wintun", "utun",
+    "tap-windows", "clash", "mihomo", "sing-box", "hamachi", "radmin",
+    "bluetooth", "npcap", "loopback",
+)
+
+
 def networks() -> list[Network]:
     result = []
     for adapter in ifaddr.get_adapters():
@@ -49,7 +57,8 @@ def networks() -> list[Network]:
     # Windows Mobile Hotspot commonly uses this address on a virtual interface.
     # Retain other private subnets too, since Windows can pick a different one.
     def rank(net):
-        virtual = any(n in net.name.lower() for n in ("vmware", "virtual", "vpn", "hyper-v", "wsl"))
+        lower = net.name.lower()
+        virtual = any(hint in lower for hint in _VIRTUAL_NIC_HINTS)
         return net.address != "192.168.137.1", virtual, net.name
 
     return sorted(result, key=rank)
@@ -195,8 +204,11 @@ class Link(asyncio.DatagramProtocol):
         if self.remote and not self.transport.is_closing():
             self.transport.sendto(packet, self.remote)
 
+    def _now_ms(self) -> int:
+        return int((self.loop.time() - self.start) * 1000) & 0xffffffff
+
     def _update(self):
-        self.stream.update(int((self.loop.time() - self.start) * 1000) & 0xffffffff)
+        self.stream.update(self._now_ms())
         self.timer = self.loop.call_later(.01 if self.remote else .1, self._update)
 
     def datagram_received(self, data, addr):
@@ -207,15 +219,22 @@ class Link(asyncio.DatagramProtocol):
         conv, cmd, _, seq = struct.unpack_from("<IBB6xI", data)
         if conv != _CONVERSATION or cmd not in (81, 82, 83, 84):
             return
+        just_connected = False
         if self.remote is None:
             if cmd != 81 or seq != 0 or len(data) < 25:
                 return
             self.remote = addr
+            just_connected = True
             self.ready.set()
         try:
             self.stream.receive(data)
             while self.stream.next_packet_available:
                 self.inbox.put_nowait(bytes(self.stream.get_received()))
+            # Immediately flush pending ACKs/responses instead of waiting for the next 10-100ms tick.
+            self.stream.update(self._now_ms())
+            if just_connected and self.timer is not None:
+                self.timer.cancel()
+                self.timer = self.loop.call_later(.01, self._update)
         except Exception:
             self.error_received(ShareError("网络包异常，请重新连接"))
 
@@ -240,10 +259,10 @@ class Link(asyncio.DatagramProtocol):
 
     async def drain(self):
         # Allow a final receipt to be acknowledged before releasing the UDP port.
-        for _ in range(50):
-            if not self.stream.get_outbound_packets():
-                return
-            await asyncio.sleep(.02)
+        self.stream.flush()
+        deadline = self.loop.time() + 0.8
+        while self.stream.get_outbound_packets() and self.loop.time() < deadline:
+            await asyncio.sleep(.01)
 
     def close(self):
         if self.timer is not None:

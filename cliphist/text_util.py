@@ -37,6 +37,12 @@ _RE_HTML_SCRIPT_STYLE = re.compile(
 _RE_HTML_TAG = re.compile(r"<[^>]+>")
 _RE_RTF_CTRL = re.compile(r"\\[a-zA-Z]+\d* ?|[{}]")
 _RE_WS = re.compile(r"\s+")
+_RE_RTF_SPACES = re.compile(r"[ \t\f\v]+")
+_RE_RTF_NL_SPACES = re.compile(r" *\n *")
+_RE_RTF_MULTI_NL = re.compile(r"\n{3,}")
+_RE_RTF_TOKEN = re.compile(
+    r"([^{}\\\r\n]+)|(\r|\n)|(\{)|(\})|\\(\*)|\\([a-zA-Z]+)([+-]?\d+)? ?|\\'([0-9a-fA-F]{2})|\\(\r\n|\r|\n)|(?:\\(.))"
+)
 _RTF_DESTINATIONS = {
     "annotation",
     "author",
@@ -96,10 +102,7 @@ def extract_html_fragment(raw: bytes) -> str:
     return ""
 
 
-def html_to_plain_text(s: str, max_len: int = 400) -> str:
-    """Convert an HTML string to plain text, stripping tags & scripts."""
-    if not s:
-        return ""
+def _html_chunk_to_plain(s: str) -> str:
     s = _RE_HTML_SCRIPT_STYLE.sub(" ", s)
     s = _RE_HTML_TAG.sub(" ", s)
     # Handle truncated HTML like "<ul style=..." where no closing ">" exists.
@@ -109,8 +112,28 @@ def html_to_plain_text(s: str, max_len: int = 400) -> str:
         s = s[:lt]
     s = _html.unescape(s)
     s = s.replace("\r\n", "\n").replace("\r", "\n")
-    s = _RE_WS.sub(" ", s).strip()
-    return s[:max_len]
+    return _RE_WS.sub(" ", s).strip()
+
+
+def html_to_plain_text(s: str, max_len: int = 400) -> str:
+    """Convert an HTML string to plain text, stripping tags & scripts."""
+    if not s:
+        return ""
+    if max_len > 0 and len(s) > max(16384, max_len * 16):
+        # Progressive prefix conversion avoids regex-scanning multi-MB HTML
+        # when only a short preview is needed.
+        limit = max(8192, max_len * 12)
+        while limit < len(s):
+            cut = s.find(">", limit)
+            sample = s[: cut + 1] if cut != -1 and cut - limit < 4096 else s[:limit]
+            # Avoid truncating inside an unclosed <script> or <style> block.
+            lower = sample.lower()
+            if lower.rfind("<script") <= lower.rfind("</script") and lower.rfind("<style") <= lower.rfind("</style"):
+                plain = _html_chunk_to_plain(sample)
+                if len(plain) >= max_len:
+                    return plain[:max_len]
+            limit *= 4
+    return _html_chunk_to_plain(s)[:max_len]
 
 
 def html_fragment_preview(raw: bytes, max_len: int = 400, *, empty: str = "(HTML)") -> str:
@@ -165,24 +188,15 @@ def rtf_to_plain_text(raw: bytes, max_len: int = 400, *, empty: str = "(RTF)") -
     except Exception:
         return empty
     out: list[str] = []
+    append = out.append
     visible_chars = 0
-
-    def append_char(char: str) -> None:
-        nonlocal visible_chars
-        if not char:
-            return
-        if char.isspace():
-            if not out:
-                return
-        else:
-            visible_chars += 1
-        out.append(char)
-
     stack: list[tuple[bool, int]] = []
     skip_group = False
     uc_skip = 1
     pending_ignorable = False
     skip_after_unicode = 0
+    destinations = _RTF_DESTINATIONS
+    token_match = _RE_RTF_TOKEN.match
 
     i = 0
     n = len(s)
@@ -202,9 +216,8 @@ def rtf_to_plain_text(raw: bytes, max_len: int = 400, *, empty: str = "(RTF)") -
             i += 1
             continue
 
-        ch = s[i]
-
         if skip_after_unicode > 0:
+            ch = s[i]
             if ch in "\r\n":
                 i += 1
                 continue
@@ -222,116 +235,101 @@ def rtf_to_plain_text(raw: bytes, max_len: int = 400, *, empty: str = "(RTF)") -
             skip_after_unicode -= 1
             continue
 
-        if ch in "\r\n":
+        m = token_match(s, i)
+        if m is None:
             i += 1
             continue
-
-        if ch == "{":
+        i = m.end()
+        kind = m.lastindex
+        if kind == 1:  # plain text run
+            plain = m.group(1)
+            pending_ignorable = False
+            if not out:
+                stripped = plain.lstrip()
+                if not stripped:
+                    continue
+                plain = stripped
+            append(plain)
+            visible_chars += len(plain) - plain.count(" ") - plain.count("\t")
+        elif kind == 2:  # \r or \n
+            continue
+        elif kind == 3:  # {
             stack.append((skip_group, uc_skip))
             pending_ignorable = False
-            i += 1
-            continue
-
-        if ch == "}":
+        elif kind == 4:  # }
             if stack:
                 skip_group, uc_skip = stack.pop()
             pending_ignorable = False
-            i += 1
-            continue
-
-        if ch != "\\":
-            pending_ignorable = False
-            append_char(ch)
-            i += 1
-            continue
-
-        i += 1
-        if i >= n:
-            break
-        ctrl = s[i]
-
-        if ctrl in "{}\\":
-            append_char(ctrl)
-            i += 1
-            continue
-
-        if ctrl == "*":
+        elif kind == 5:  # \*
             pending_ignorable = True
-            i += 1
-            continue
-
-        if ctrl == "'":
-            if i + 2 < n:
-                hex_code = s[i + 1 : i + 3]
-                try:
-                    b = int(hex_code, 16)
-                    append_char(bytes((b,)).decode("cp1252", errors="ignore"))
-                    i += 3
-                    continue
-                except Exception:
-                    pass
-            i += 1
-            continue
-
-        if ctrl.isalpha():
-            start = i
-            while i < n and s[i].isalpha():
-                i += 1
-            word = s[start:i].lower()
-
-            sign = 1
-            if i < n and s[i] in "+-":
-                if s[i] == "-":
-                    sign = -1
-                i += 1
-            num_start = i
-            while i < n and s[i].isdigit():
-                i += 1
-            num: int | None = None
-            if i > num_start:
-                num = sign * int(s[num_start:i])
-
-            if i < n and s[i] == " ":
-                i += 1
-
-            if pending_ignorable or word in _RTF_DESTINATIONS:
+        elif kind == 6 or kind == 7:  # control word (+ optional numeric param)
+            w = m.group(6).lower()
+            if pending_ignorable or w in destinations:
                 skip_group = True
                 pending_ignorable = False
                 continue
             pending_ignorable = False
-
-            if word in ("par", "line"):
-                append_char("\n")
-                continue
-            if word == "tab":
-                append_char("\t")
-                continue
-            if word == "uc" and num is not None:
-                uc_skip = max(0, num)
-                continue
-            if word == "u" and num is not None:
-                code = num if num >= 0 else num + 65536
-                try:
-                    append_char(chr(code))
-                except Exception:
-                    pass
-                skip_after_unicode = max(0, uc_skip)
-                continue
-            continue
-
-        pending_ignorable = False
-        if ctrl == "~":
-            append_char(" ")
-        elif ctrl in ("-", "_"):
-            append_char("-")
-        else:
-            append_char(ctrl)
-        i += 1
+            if w in ("par", "line"):
+                if out:
+                    append("\n")
+            elif w == "tab":
+                if out:
+                    append("\t")
+            elif w == "uc":
+                num_s = m.group(7)
+                if num_s is not None:
+                    uc_skip = max(0, int(num_s))
+            elif w == "u":
+                num_s = m.group(7)
+                if num_s is not None:
+                    num = int(num_s)
+                    code = num if num >= 0 else num + 65536
+                    try:
+                        c = chr(code)
+                        if not c.isspace():
+                            append(c)
+                            visible_chars += 1
+                        elif out:
+                            append(c)
+                    except Exception:
+                        pass
+                    skip_after_unicode = max(0, uc_skip)
+        elif kind == 8:  # \'xx hex escape
+            pending_ignorable = False
+            c = bytes((int(m.group(8), 16),)).decode("cp1252", errors="ignore")
+            if c:
+                if not c.isspace():
+                    append(c)
+                    visible_chars += 1
+                elif out:
+                    append(c)
+        elif kind == 9:  # escaped newline (\\\r\n, \\\r, \\\n) -> RTF paragraph break
+            pending_ignorable = False
+            if out:
+                append("\n")
+        elif kind == 10:  # escaped single char
+            esc = m.group(10)
+            pending_ignorable = False
+            if esc == "~":
+                if out:
+                    append(" ")
+            elif esc in ("-", "_"):
+                append("-")
+                visible_chars += 1
+            elif esc in ("{", "}", "\\"):
+                append(esc)
+                visible_chars += 1
+            else:
+                if not esc.isspace():
+                    append(esc)
+                    visible_chars += 1
+                elif out:
+                    append(esc)
 
     text = "".join(out).replace("\r\n", "\n").replace("\r", "\n")
-    text = re.sub(r"[ \t\f\v]+", " ", text)
-    text = re.sub(r" *\n *", "\n", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = _RE_RTF_SPACES.sub(" ", text)
+    text = _RE_RTF_NL_SPACES.sub("\n", text)
+    text = _RE_RTF_MULTI_NL.sub("\n\n", text)
     text = text.strip()
     if not text:
         return empty

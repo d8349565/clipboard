@@ -34,6 +34,8 @@ class OversizedClipboardNotice:
     size: int
     limit: int
 
+_DIBV5_FMT: Final[int] = getattr(win32con, "CF_DIBV5", 17)
+_global_size_fn = None
 _cached_html_fmt: int | None = None
 _cached_rtf_fmt: int | None = None
 _cached_exclude_monitor_fmt: int | None = None
@@ -126,10 +128,14 @@ def _global_memory_size(handle: object) -> int | None:
     if not handle:
         return None
     try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        global_size = kernel32.GlobalSize
-        global_size.argtypes = [ctypes.c_void_p]
-        global_size.restype = ctypes.c_size_t
+        global _global_size_fn
+        global_size = _global_size_fn
+        if global_size is None:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            global_size = kernel32.GlobalSize
+            global_size.argtypes = [ctypes.c_void_p]
+            global_size.restype = ctypes.c_size_t
+            _global_size_fn = global_size
         size = int(global_size(ctypes.c_void_p(int(handle))))
         return size if size > 0 else None
     except Exception:
@@ -153,7 +159,7 @@ def _clipboard_data_size(fmt: int) -> int | None:
 
 def _capture_image_bytes(max_bytes: int = MAX_IMAGE_BYTES) -> tuple[bytes | None, int]:
     """返回 (图片字节, 超限大小)。超限大小 > 0 表示存在被跳过的过大图片。"""
-    dibv5_fmt = getattr(win32con, "CF_DIBV5", 17)
+    dibv5_fmt = _DIBV5_FMT
     oversized = 0
     for fmt in (dibv5_fmt, win32con.CF_DIB):
         if not win32clipboard.IsClipboardFormatAvailable(fmt):
@@ -184,9 +190,8 @@ def _capture_image_bytes(max_bytes: int = MAX_IMAGE_BYTES) -> tuple[bytes | None
 
 
 def _has_image_format() -> bool:
-    dibv5_fmt = getattr(win32con, "CF_DIBV5", 17)
     return bool(
-        win32clipboard.IsClipboardFormatAvailable(dibv5_fmt)
+        win32clipboard.IsClipboardFormatAvailable(_DIBV5_FMT)
         or win32clipboard.IsClipboardFormatAvailable(win32con.CF_DIB)
     )
 

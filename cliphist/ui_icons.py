@@ -25,18 +25,24 @@ _ICONS = {
 _ASSETS = Path(__file__).resolve().parent.parent / "assets" / "ui"
 
 
+@lru_cache(maxsize=64)
+def _svg_source(kind: str) -> str:
+    return (_ASSETS / (_ICONS.get(kind, "file-text") + ".svg")).read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=16)
 def app_logo(size: int, dpr: float) -> QPixmap:
     return QIcon(str(_ASSETS.parent / "icon.ico")).pixmap(QSize(size, size), dpr)
 
 
+@lru_cache(maxsize=256)
 def control_icon(kind: str, color: str) -> QIcon:
     return QIcon(type_icon(kind, color, 20, 2.0))
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=512)
 def type_icon(kind: str, color: str, size: int, dpr: float, filled: bool = False) -> QPixmap:
-    source = (_ASSETS / (_ICONS.get(kind, "file-text") + ".svg")).read_text(encoding="utf-8")
-    source = source.replace("currentColor", color)
+    source = _svg_source(kind).replace("currentColor", color)
     if filled:
         source = source.replace('fill="none"', f'fill="{color}"')
     pixmap = QPixmap(round(size * dpr), round(size * dpr))

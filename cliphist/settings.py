@@ -28,6 +28,10 @@ class AppSettings:
     panel_height: int = 620
     theme: str = "system"
     trim_text_edges: bool = False
+    share_device_name: str = ""
+    share_device_host: str = ""
+    share_network_address: str = ""
+    shell_context_menu: bool = False
 
 
 def default_app_dir() -> str:
@@ -77,6 +81,10 @@ def load_settings() -> AppSettings:
         panel_height=panel_height,
         theme=normalize_theme(data.get("theme", "system")),
         trim_text_edges=data.get("trim_text_edges") is True,
+        share_device_name=str(data.get("share_device_name") or "").strip()[:48],
+        share_device_host=str(data.get("share_device_host") or "").strip()[:45],
+        share_network_address=str(data.get("share_network_address") or "").strip()[:45],
+        shell_context_menu=data.get("shell_context_menu") is True,
     )
 
 

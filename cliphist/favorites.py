@@ -93,6 +93,9 @@ class FavoriteEntry:
 class FavoritesStore:
     def __init__(self, entries: list[FavoriteEntry] | None = None) -> None:
         self._entries: list[FavoriteEntry] = entries[:] if entries else []
+        self._by_id: dict[str, FavoriteEntry] = {e.fav_id: e for e in self._entries}
+        self._blob_prune_epoch: int = 1
+        self._blob_pruned_epoch: int = 0
         self._lock = RLock()
         self._io_lock = RLock()
 
@@ -108,24 +111,33 @@ class FavoritesStore:
     def contains(self, item: ClipboardItem) -> bool:
         fid = item_fingerprint(item)
         with self._lock:
-            return any(e.fav_id == fid for e in self._entries)
+            return fid in self._by_id
 
     def add_or_promote(self, item: ClipboardItem) -> str:
         fid = item_fingerprint(item)
         with self._lock:
-            for i, e in enumerate(self._entries):
-                if e.fav_id == fid:
-                    self._entries.insert(0, self._entries.pop(i))
-                    return fid
-            self._entries.insert(0, FavoriteEntry(fav_id=fid, item=item.prepared()))
+            if fid in self._by_id:
+                for i, e in enumerate(self._entries):
+                    if e.fav_id == fid:
+                        if i > 0:
+                            self._entries.insert(0, self._entries.pop(i))
+                        return fid
+            entry = FavoriteEntry(fav_id=fid, item=item.prepared())
+            self._entries.insert(0, entry)
+            self._by_id[fid] = entry
             self._enforce_limit()
         return fid
 
     def remove_by_id(self, fav_id: str) -> bool:
         with self._lock:
+            entry = self._by_id.pop(fav_id, None)
+            if entry is None:
+                return False
             for i, e in enumerate(self._entries):
                 if e.fav_id == fav_id:
                     self._entries.pop(i)
+                    if e.raw_blob or e.image_blob:
+                        self._blob_prune_epoch += 1
                     return True
         return False
 
@@ -135,14 +147,26 @@ class FavoritesStore:
         if not targets:
             return 0
         with self._lock:
-            before = len(self._entries)
-            self._entries = [entry for entry in self._entries if entry.fav_id not in targets]
-            return before - len(self._entries)
+            removed = 0
+            kept: list[FavoriteEntry] = []
+            for entry in self._entries:
+                if entry.fav_id in targets:
+                    removed += 1
+                    self._by_id.pop(entry.fav_id, None)
+                    if entry.raw_blob or entry.image_blob:
+                        self._blob_prune_epoch += 1
+                else:
+                    kept.append(entry)
+            if removed:
+                self._entries = kept
+            return removed
 
     def replace_item(self, old_item: ClipboardItem, new_item: ClipboardItem) -> bool:
         old_id = item_fingerprint(old_item)
         new_id = item_fingerprint(new_item)
         with self._lock:
+            if old_id not in self._by_id:
+                return False
             old_idx = -1
             new_idx = -1
             for i, e in enumerate(self._entries):
@@ -159,7 +183,14 @@ class FavoritesStore:
                 raw_blob=old_entry.raw_blob if new_item.raw_bytes is None else None,
                 image_blob=old_entry.image_blob if new_item.image_bytes is None else None,
             )
+            if (old_entry.raw_blob and not replacement.raw_blob) or (old_entry.image_blob and not replacement.image_blob):
+                self._blob_prune_epoch += 1
+            self._by_id.pop(old_id, None)
+            self._by_id[new_id] = replacement
             if new_idx >= 0 and new_idx != old_idx:
+                overwritten = self._entries[new_idx]
+                if overwritten.raw_blob or overwritten.image_blob:
+                    self._blob_prune_epoch += 1
                 self._entries.pop(old_idx)
                 if old_idx < new_idx:
                     new_idx -= 1
@@ -171,15 +202,23 @@ class FavoritesStore:
     def toggle(self, item: ClipboardItem) -> tuple[bool, str]:
         fid = item_fingerprint(item)
         with self._lock:
-            if self.remove_by_id(fid):
+            if fid in self._by_id and self.remove_by_id(fid):
                 return False, fid
-            self._entries.insert(0, FavoriteEntry(fav_id=fid, item=item.prepared()))
+            entry = FavoriteEntry(fav_id=fid, item=item.prepared())
+            self._entries.insert(0, entry)
+            self._by_id[fid] = entry
             self._enforce_limit()
             return True, fid
 
     def _enforce_limit(self) -> None:
         if len(self._entries) > MAX_FAVORITES:
+            evicted = self._entries[MAX_FAVORITES:]
             del self._entries[MAX_FAVORITES:]
+            for e in evicted:
+                if self._by_id.get(e.fav_id) is e:
+                    self._by_id.pop(e.fav_id, None)
+                if e.raw_blob or e.image_blob:
+                    self._blob_prune_epoch += 1
 
     def move(self, from_index: int, to_index: int) -> None:
         with self._lock:
@@ -254,7 +293,7 @@ class FavoritesStore:
         """Restore one favorite's payload without eagerly loading all favorites."""
         fid = item_fingerprint(item)
         with self._lock:
-            entry = next((e for e in self._entries if e.fav_id == fid), None)
+            entry = self._by_id.get(fid)
             if entry is None:
                 return item
             raw_ref, image_ref = entry.raw_blob, entry.image_blob
@@ -302,6 +341,8 @@ class FavoritesStore:
                 entries.append(FavoriteEntry(fav_id=fav_id, item=item, raw_blob=raw_ref, image_blob=image_ref))
         with self._lock:
             self._entries = entries
+            self._by_id = {e.fav_id: e for e in entries}
+            self._blob_prune_epoch += 1
 
     def save(self) -> None:
         path = self.path()
@@ -327,6 +368,8 @@ class FavoritesStore:
                                 referenced.add(image_ref)
                             entry.item = entry.item.slim(fingerprint=entry.fav_id)
                             favorites.append({"id": entry.fav_id, "item": _encode_item(entry.item, raw_ref, image_ref)})
+                        prune_epoch = self._blob_prune_epoch
+                        need_prune = prune_epoch > self._blob_pruned_epoch
                         break
 
                 written: list[tuple[FavoriteEntry, str | None, str | None]] = []
@@ -357,4 +400,8 @@ class FavoritesStore:
                         os.remove(temp_path)
                     except OSError:
                         pass
-            self._prune_blobs(referenced)
+            if need_prune:
+                self._prune_blobs(referenced)
+                with self._lock:
+                    if self._blob_prune_epoch == prune_epoch:
+                        self._blob_pruned_epoch = prune_epoch

@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import tempfile
 import time
 from contextlib import ExitStack
@@ -15,11 +16,25 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 from .lan import link, visible
 from .session import APPLICATION, Proxy, receive_channel, session
 from .wire import Fields, Long, ShareError, file_block, message, read_block, require
 
 _LIMIT = 100
+_TCP_STREAM_LIMIT = 4 * 1024 * 1024
+_WRITE_DRAIN_WATERMARK = 1024 * 1024
+
+
+def _tune_socket(writer) -> None:
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]')
 _RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$) *(?:\.|$)", re.I)
 
@@ -123,11 +138,15 @@ async def send_files(net, peer, label, files, total, channel, notify):
     port, key, count = hello.num(3), hello.raw(4), hello.num(5)
     require(1024 <= port <= 65535 and len(key) == 16 and 1 <= count <= 8)
     task = str(time.time_ns() // 1_000_000).encode()
+    cipher = AESGCM(key)
     with ExitStack() as stack:
         writers = []
         for _ in range(count):
-            connect = asyncio.open_connection(peer.host, port, local_addr=(net.address, 0))
+            connect = asyncio.open_connection(
+                peer.host, port, local_addr=(net.address, 0), limit=_TCP_STREAM_LIMIT,
+            )
             _, writer = await asyncio.wait_for(connect, 10)
+            _tune_socket(writer)
             stack.callback(writer.close)
             writers.append(writer)
         notify("status", "等待手机接收…")
@@ -142,17 +161,28 @@ async def send_files(net, peer, label, files, total, channel, notify):
             notify("status", f"正在发送 {index}/{len(files)}")
             offset = 0
             source = item.source
-            with (source.open("rb") if isinstance(source, Path) else BytesIO(source)) as f:
+            with (source.open("rb", buffering=1024 * 1024) if isinstance(source, Path) else BytesIO(source)) as f:
                 lane = 0
+                used_lanes = set()
+                unflushed = 0
                 while True:
                     data = f.read(256 * 1024)
                     require(offset + len(data) <= item.size and (data or offset == item.size),
                             "文件大小已变化，已停止发送")
                     writer = writers[lane]
-                    writer.write(file_block(key, index, offset, data))
-                    await asyncio.wait_for(writer.drain(), 60)
+                    writer.write(file_block(cipher, index, offset, data))
+                    used_lanes.add(lane)
+                    unflushed += len(data)
                     if not data:
+                        for idx in used_lanes:
+                            await asyncio.wait_for(writers[idx].drain(), 60)
                         break
+                    if (
+                        unflushed >= _WRITE_DRAIN_WATERMARK
+                        or writer.transport.get_write_buffer_size() >= _WRITE_DRAIN_WATERMARK
+                    ):
+                        await asyncio.wait_for(writer.drain(), 60)
+                        unflushed = 0
                     if mode == 2:
                         lane = (lane + 1) % count
                     offset += len(data)
@@ -186,11 +216,12 @@ async def receive_files(net, host, name, channel, destination, confirm, notify):
         if writer.get_extra_info("peername")[0] != host or ready.done():
             writer.close()
             return
+        _tune_socket(writer)
         clients.append(writer)
         ready.set_result(reader)
 
     key = os.urandom(16)
-    server = await asyncio.start_server(connected, net.address, 0, backlog=2)
+    server = await asyncio.start_server(connected, net.address, 0, backlog=2, limit=_TCP_STREAM_LIMIT)
     try:
         port = server.sockets[0].getsockname()[1]
         channel.post(1, {1: 1, 2: 0, 3: port, 4: key, 5: True, 6: False})
@@ -229,6 +260,7 @@ async def receive_files(net, host, name, channel, destination, confirm, notify):
 
 async def _write_files(channel, reader, listing, staged, key, total, notify):
     done = 0
+    cipher = AESGCM(key)
     while listing:
         meta = await asyncio.wait_for(channel.read(3), 60)
         token, stream = meta.raw(5), meta.num(1)
@@ -236,21 +268,22 @@ async def _write_files(channel, reader, listing, staged, key, total, notify):
         item = listing.pop(token)
         require(len(meta.raw(2)) == 8 and meta.num(2) in (item.size, 2**64 - 1))
         path = staged / item.name
-        digest = hashlib.sha256()
+        digest = hashlib.sha256() if item.digest else None
         offset = 0
-        with path.open("xb") as output:
+        with path.open("xb", buffering=1024 * 1024) as output:
             channel.post(4, {1: stream, 2: 1})
             while True:
-                part = await asyncio.wait_for(read_block(reader, key, stream, offset), 60)
+                part = await asyncio.wait_for(read_block(reader, cipher, stream, offset), 60)
                 if not part:
                     break
                 offset += len(part)
                 require(offset <= item.size, "收到的内容超过声明的大小")
                 output.write(part)
-                digest.update(part)
+                if digest is not None:
+                    digest.update(part)
                 done += len(part)
                 notify("progress", (done, total))
-        require(offset == item.size and (not item.digest or item.digest == digest.hexdigest()),
+        require(offset == item.size and (digest is None or item.digest == digest.hexdigest()),
                 "文件没有收全或校验失败，未保留本批文件")
         if os.name == "nt":
             # Keep the Windows downloaded-file warning for untrusted content.

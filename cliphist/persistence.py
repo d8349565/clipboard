@@ -11,7 +11,7 @@ from typing import Any, TypedDict
 
 log = logging.getLogger(__name__)
 
-from .models import ClipboardItem, ClipboardItemType, _bytes_hash, MAX_IMAGE_BYTES, MAX_RICH_RAW_BYTES
+from .models import ClipboardItem, ClipboardItemType, MAX_IMAGE_BYTES, MAX_RICH_RAW_BYTES, _RE_URL, _bytes_hash
 
 
 class ImageCompactionStatus(TypedDict):
@@ -35,6 +35,10 @@ class SQLiteHistoryStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA temp_store=MEMORY;")
+        self._conn.execute("PRAGMA cache_size=-16384;")
+        if not str(db_path).startswith("\\\\"):
+            self._conn.execute("PRAGMA mmap_size=134217728;")
         self._init_schema()
         self._count_hint = self.count()
 
@@ -62,11 +66,17 @@ class SQLiteHistoryStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_created_at_id ON clipboard_items(created_at_ms DESC, id DESC)"
         )
-        self._ensure_column("image_bytes", "BLOB")
+        cur = self._conn.execute("PRAGMA table_info(clipboard_items)")
+        existing = {str(row[1]).lower() for row in cur.fetchall()}
         # Existing databases have NULL metadata and are read as identity.
-        self._ensure_column("raw_encoding", "TEXT")
-        self._ensure_column("raw_size", "INTEGER")
-        self._ensure_column("fingerprint", "TEXT")
+        for col_name, col_type in (
+            ("image_bytes", "BLOB"),
+            ("raw_encoding", "TEXT"),
+            ("raw_size", "INTEGER"),
+            ("fingerprint", "TEXT"),
+        ):
+            if col_name not in existing:
+                self._conn.execute(f"ALTER TABLE clipboard_items ADD COLUMN {col_name} {col_type}")
         self._conn.commit()
 
     def _ensure_column(self, column_name: str, column_type: str) -> None:
@@ -132,16 +142,16 @@ class SQLiteHistoryStore:
         self._count_hint = min(self._count_hint, limit)
 
     def _do_trim(self, limit: int) -> None:
-        self._conn.execute(
-            """
-            DELETE FROM clipboard_items
-            WHERE id NOT IN (
-              SELECT id FROM clipboard_items
-              ORDER BY created_at_ms DESC, id DESC
-              LIMIT ?
-            )
-            """,
+        row = self._conn.execute(
+            "SELECT created_at_ms, id FROM clipboard_items ORDER BY created_at_ms DESC, id DESC LIMIT 1 OFFSET ?",
             (limit,),
+        ).fetchone()
+        if row is None:
+            return
+        cutoff_ms, cutoff_id = row
+        self._conn.execute(
+            "DELETE FROM clipboard_items WHERE created_at_ms < ? OR (created_at_ms = ? AND id <= ?)",
+            (cutoff_ms, cutoff_ms, cutoff_id),
         )
 
     def clear(self) -> None:
@@ -219,7 +229,14 @@ class SQLiteHistoryStore:
             " ORDER BY created_at_ms DESC, id DESC LIMIT ? OFFSET ?",
             (limit, offset),
         )
+        rows = cur.fetchall()
         items: list[ClipboardItem] = []
+        append = items.append
+        fromtimestamp = datetime.fromtimestamp
+        utc = timezone.utc
+        json_loads = json.loads
+        valid_types = _VALID_ITEM_TYPES
+        re_url_fullmatch = _RE_URL.fullmatch
         for (
             row_id,
             created_at_ms,
@@ -231,22 +248,49 @@ class SQLiteHistoryStore:
             raw_encoding,
             stored_raw_size,
             fingerprint,
-        ) in cur.fetchall():
-            created_at = datetime.fromtimestamp(created_at_ms / 1000, tz=timezone.utc)
+        ) in rows:
+            coerced_type: ClipboardItemType = item_type if item_type in valid_types else "unknown"
+            if coerced_type == "image":
+                raw_size = _slim_raw_size(coerced_type, raw_len, raw_encoding, stored_raw_size)
+                if raw_size == 0:
+                    continue
+            else:
+                raw_size = raw_len if raw_len and raw_len > 0 else 0
             file_paths = None
             if file_paths_json:
                 try:
-                    file_paths = tuple(json.loads(file_paths_json))
+                    file_paths = tuple(json_loads(file_paths_json))
                 except Exception:
                     file_paths = None
-            coerced_type = _coerce_item_type(item_type)
-            raw_size = _slim_raw_size(coerced_type, raw_len, raw_encoding, stored_raw_size)
-            img_size = img_len or 0
-            if coerced_type == "image" and raw_size == 0:
-                continue
-            items.append(
+            source = "\n".join(file_paths) if coerced_type == "files" and file_paths else (text or "")
+            if not source:
+                search_index = ""
+            elif (
+                source.isascii()
+                and "\n" not in source
+                and "\r" not in source
+                and "\t" not in source
+                and "\v" not in source
+                and "\f" not in source
+                and "  " not in source
+            ):
+                search_index = source.strip().lower()
+            else:
+                search_index = " ".join(source.split()).lower()
+            if coerced_type == "text":
+                display_type = (
+                    "link"
+                    if search_index
+                    and len(search_index) <= 2048
+                    and search_index.startswith(("http://", "https://", "www."))
+                    and re_url_fullmatch(search_index)
+                    else "text"
+                )
+            else:
+                display_type = coerced_type
+            append(
                 ClipboardItem(
-                    created_at=created_at,
+                    created_at=fromtimestamp(created_at_ms / 1000, tz=utc),
                     item_type=coerced_type,
                     text=text,
                     file_paths=file_paths,
@@ -254,9 +298,11 @@ class SQLiteHistoryStore:
                     image_bytes=None,
                     db_id=row_id,
                     raw_size=raw_size,
-                    image_size=img_size,
+                    image_size=img_len or 0,
                     _fingerprint=fingerprint,
-                ).with_search_index()
+                    _search_index=search_index,
+                    _display_type=display_type,
+                )
             )
         return items
 
@@ -420,7 +466,7 @@ def _encode_raw_payload(
     if item_type != "image" or not raw or raw_size > MAX_IMAGE_BYTES:
         return raw, _RAW_ENCODING_IDENTITY, raw_size
     try:
-        compressed = zlib.compress(raw)
+        compressed = zlib.compress(raw, 3)
     except Exception:
         log.warning("压缩图片负载失败，保留原始字节", exc_info=True)
         return raw, _RAW_ENCODING_IDENTITY, raw_size
@@ -502,8 +548,11 @@ def _slim_raw_size(
     return original_size
 
 
+_VALID_ITEM_TYPES = frozenset(("text", "files", "image", "html", "rtf", "unknown"))
+
+
 def _coerce_item_type(v: str) -> ClipboardItemType:
-    if v in ("text", "files", "image", "html", "rtf", "unknown"):
+    if v in _VALID_ITEM_TYPES:
         return v  # type: ignore[return-value]
     return "unknown"
 

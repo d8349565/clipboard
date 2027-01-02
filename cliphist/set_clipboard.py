@@ -67,9 +67,9 @@ def set_clipboard_item(
     plain_text = item.text or ""
     if item.item_type == "text" and trim_text_edges:
         plain_text = trim_plain_text(plain_text)
-    elif item.item_type == "html" and item.raw_bytes:
+    elif item.item_type == "html" and item.raw_bytes and not plain_text:
         plain_text = _extract_html_fragment_preview(item.raw_bytes, max_len=65536) or plain_text
-    elif item.item_type == "rtf" and item.raw_bytes:
+    elif item.item_type == "rtf" and item.raw_bytes and not plain_text:
         plain_text = _rtf_preview(item.raw_bytes, max_len=65536) or plain_text
     rich_format: int | None = None
     if item.item_type == "html":

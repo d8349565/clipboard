@@ -1,6 +1,7 @@
 import os
 import sys
 import ctypes
+import json
 import logging
 import time
 from logging.handlers import RotatingFileHandler
@@ -38,7 +39,35 @@ _configure_logging()
 _SINGLE_INSTANCE_MUTEX = "Local\\ClipHist.SingleInstance"
 _ERROR_ALREADY_EXISTS = 183
 _WM_APP_SHOW_PANEL = 0x8000 + 3
+_WM_COPYDATA = 0x004A
+_COPYDATA_SEND_FILES = 0x43484D53
+_SMTO_ABORTIFHUNG = 0x0002
 _mutex_handle: int | None = None
+
+
+class _COPYDATASTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("dwData", ctypes.c_size_t),
+        ("cbData", ctypes.c_uint32),
+        ("lpData", ctypes.c_void_p),
+    ]
+
+
+def _parse_send_file_args(argv: list[str]) -> list[str]:
+    paths: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg == "--send-file":
+            if i + 1 < n:
+                raw = argv[i + 1].strip().strip('"')
+                if raw:
+                    paths.append(os.path.abspath(raw))
+                i += 2
+                continue
+        i += 1
+    return paths
 
 
 def _acquire_single_instance() -> bool:
@@ -102,55 +131,103 @@ def _load_app():
     return ClipHistApp
 
 
+def _find_hidden_window(attempts: int = 5, delay_s: float = 0.06) -> tuple[ctypes.WinDLL, int | None]:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    find_window = user32.FindWindowW
+    find_window.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+    find_window.restype = ctypes.c_void_p
+
+    hwnd = None
+    for attempt in range(attempts):
+        hwnd = find_window("ClipHistHiddenWindow", "ClipHistHiddenWindow")
+        if hwnd:
+            break
+        if attempt + 1 < attempts:
+            time.sleep(delay_s)
+    return user32, hwnd
+
+
+def _allow_window_foreground(user32: ctypes.WinDLL, hwnd: int) -> None:
+    get_pid = user32.GetWindowThreadProcessId
+    get_pid.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    get_pid.restype = ctypes.c_uint32
+
+    allow_fg = user32.AllowSetForegroundWindow
+    allow_fg.argtypes = [ctypes.c_uint32]
+    allow_fg.restype = ctypes.c_int
+
+    pid = ctypes.c_uint32(0)
+    get_pid(hwnd, ctypes.byref(pid))
+    if pid.value:
+        allow_fg(pid.value)
+
+
 def _activate_existing_instance() -> bool:
     if os.name != "nt":
         return False
     try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        find_window = user32.FindWindowW
-        find_window.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
-        find_window.restype = ctypes.c_void_p
-
-        get_pid = user32.GetWindowThreadProcessId
-        get_pid.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-        get_pid.restype = ctypes.c_uint32
-
-        allow_fg = user32.AllowSetForegroundWindow
-        allow_fg.argtypes = [ctypes.c_uint32]
-        allow_fg.restype = ctypes.c_int
-
-        post_msg = user32.PostMessageW
-        post_msg.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
-        post_msg.restype = ctypes.c_int
-
-        hwnd = None
-        for attempt in range(5):
-            hwnd = find_window("ClipHistHiddenWindow", "ClipHistHiddenWindow")
-            if hwnd:
-                break
-            if attempt < 4:
-                time.sleep(0.06)
+        user32, hwnd = _find_hidden_window(attempts=5, delay_s=0.06)
         if not hwnd:
             return False
 
-        pid = ctypes.c_uint32(0)
-        get_pid(hwnd, ctypes.byref(pid))
-        if pid.value:
-            allow_fg(pid.value)
+        _allow_window_foreground(user32, hwnd)
+        post_msg = user32.PostMessageW
+        post_msg.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        post_msg.restype = ctypes.c_int
         return bool(post_msg(hwnd, _WM_APP_SHOW_PANEL, 0, 0))
     except Exception:
         return False
 
 
+def _send_files_to_existing_instance(paths: list[str]) -> bool:
+    if os.name != "nt" or not paths:
+        return False
+    try:
+        # Wait up to ~12s in case a parallel Explorer multi-select invocation just started ClipHist cold
+        # (PyInstaller --onefile extraction + Qt startup can exceed 3s).
+        user32, hwnd = _find_hidden_window(attempts=200, delay_s=0.06)
+        if not hwnd:
+            return False
+
+        _allow_window_foreground(user32, hwnd)
+        payload = json.dumps(paths, ensure_ascii=False).encode("utf-8")
+        buf = ctypes.create_string_buffer(payload, len(payload))
+        cds = _COPYDATASTRUCT(
+            dwData=_COPYDATA_SEND_FILES,
+            cbData=len(payload),
+            lpData=ctypes.cast(buf, ctypes.c_void_p),
+        )
+        send_timeout = user32.SendMessageTimeoutW
+        send_timeout.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        send_timeout.restype = ctypes.c_ssize_t
+        result = ctypes.c_size_t(0)
+        ok = send_timeout(hwnd, _WM_COPYDATA, 0, ctypes.byref(cds), _SMTO_ABORTIFHUNG, 3000, ctypes.byref(result))
+        return bool(ok and result.value)
+    except Exception:
+        return False
+
+
 def main() -> None:
+    send_files = _parse_send_file_args(sys.argv[1:])
     if not _acquire_single_instance():
-        if not _activate_existing_instance():
+        if send_files:
+            if not _send_files_to_existing_instance(send_files):
+                _msgbox("无法向正在运行的 ClipHist 发送文件，请确认程序正常运行后重试。")
+        elif not _activate_existing_instance():
             _msgbox("ClipHist 已在运行中。\n\n请查看系统托盘区域的 ClipHist 图标。")
         raise SystemExit(0)
 
     ClipHistApp = _load_app()
     try:
-        app = ClipHistApp()
+        app = ClipHistApp(initial_send_files=send_files or None)
         raise SystemExit(app.run())
     finally:
         _release_single_instance()

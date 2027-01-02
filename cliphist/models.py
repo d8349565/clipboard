@@ -64,6 +64,18 @@ def _search_text_lower(item: "ClipboardItem") -> str:
         source = "\n".join(item.file_paths or ())
     else:
         source = item.text or ""
+    if not source:
+        return ""
+    if (
+        source.isascii()
+        and "\n" not in source
+        and "\r" not in source
+        and "\t" not in source
+        and "\v" not in source
+        and "\f" not in source
+        and "  " not in source
+    ):
+        return source.strip().lower()
     return " ".join(source.split()).lower()
 
 
@@ -71,8 +83,10 @@ def _display_type_for(item: "ClipboardItem", search_index: str | None = None) ->
     """Return the UI category without requiring the filter to rescan raw text."""
     if item.item_type == "text":
         source = (search_index if search_index is not None else (item.text or "")).strip()
-        if source and len(source) <= 2048 and _RE_URL.fullmatch(source):
-            return "link"
+        if source and len(source) <= 2048:
+            prefix = source[:4].lower()
+            if (prefix == "http" or prefix == "www.") and _RE_URL.fullmatch(source):
+                return "link"
     return item.item_type
 
 
